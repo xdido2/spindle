@@ -57,11 +57,70 @@ mod tests {
     use super::*;
 
     #[test]
-    fn take_returns_first_added_job() {
-        let mut q = Queue::new();
-        q.add("a".to_string());
-        q.add("b".to_string());
+    fn take_returns_jobs_in_fifo_order() {
+        let mut q: Queue = Queue::new();
+        let first_id: u64 = q.add("a".to_string());
+        let second_id: u64 = q.add("b".to_string());
 
-        assert_eq!(q.take(), Some((1, "a".to_string())));
+        assert_eq!(q.take(), Some((first_id, "a".to_string())));
+        assert_eq!(q.take(), Some((second_id, "b".to_string())));
+    }
+
+    #[test]
+    fn take_on_empty_queue_returns_none() {
+        let mut q: Queue = Queue::new();
+
+        assert_eq!(q.take(), None);
+    }
+
+    #[test]
+    fn add_return_unique_id_when_created() {
+        let mut q: Queue = Queue::new();
+        let id1: u64 = q.add("a".to_string());
+        let id2: u64 = q.add("b".to_string());
+        let id3: u64 = q.add("c".to_string());
+
+        assert_eq!(id1, 1);
+        assert_eq!(id2, 2);
+        assert_eq!(id3, 3);
+    }
+
+    #[test]
+    fn confirm_taken_job_returns_true() {
+        let mut q: Queue = Queue::new();
+        let id1: u64 = q.add("a".to_string());
+        let id2: u64 = q.add("b".to_string());
+
+        q.take();
+        q.take();
+
+        assert!(q.confirm(id1));
+        assert!(q.confirm(id2));
+    }
+
+    #[test]
+    fn confirm_unknown_id_returns_false() {
+        let mut q: Queue = Queue::new();
+
+        assert!(!q.confirm(1));
+        assert!(!q.confirm(2));
+    }
+
+    #[test]
+    fn confirm_same_job_twice_returns_false_second_time() {
+        let mut q: Queue = Queue::new();
+        let id: u64 = q.add('a'.to_string());
+        q.take();
+
+        assert!(q.confirm(id));
+        assert!(!q.confirm(id));
+    }
+
+    #[test]
+    fn confirm_not_taken_job_returns_false() {
+        let mut q: Queue = Queue::new();
+        let id: u64 = q.add("a".to_string());
+
+        assert!(!q.confirm(id));
     }
 }
