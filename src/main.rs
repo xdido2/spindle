@@ -1,7 +1,46 @@
+use std::{
+    io::{BufReader, prelude::*},
+    net::{TcpListener, TcpStream},
+};
+
+use handlers::handle_line;
+use queue::Queue;
+
 mod commands;
 mod handlers;
 mod queue;
 
 fn main() {
-    println!("Hello, world!");
+    let listener = TcpListener::bind("127.0.0.1:8084").unwrap();
+
+    let mut queue = Queue::new();
+
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => handle_conn(stream, &mut queue),
+            // A failed accept must not kill the server.
+            Err(e) => eprintln!("accept failed: {e}"),
+        }
+    }
+}
+
+fn handle_conn(stream: TcpStream, queue: &mut Queue) {
+    // writer can borrow the same socket at once.
+    let reader = BufReader::new(&stream);
+    let mut writer = &stream;
+
+    for line in reader.lines() {
+        let line = match line {
+            Ok(line) => line,
+            // Broken connection: drop this client only.
+            Err(_) => break,
+        };
+
+        let response = handle_line(&line, queue);
+
+        // Every response ends with '\n' so the client can find its end.
+        if writeln!(writer, "{response}").is_err() {
+            break;
+        }
+    }
 }
