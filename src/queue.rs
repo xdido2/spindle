@@ -89,6 +89,8 @@ impl Queue {
     }
 
     pub fn confirm(&mut self, job_id: u64) -> bool {
+        self.requeue_expired();
+
         match self.in_progress.remove(&job_id) {
             Some(..) => true,
             None => false,
@@ -245,5 +247,40 @@ mod tests {
         q.take();
 
         assert!(q.confirm(id));
+    }
+
+    #[test]
+    fn late_confirm_is_rejected_even_if_nobody_called_take() {
+        let mut q = Queue::with_timeout(SHORT);
+        let id = q.add("a".to_string());
+        q.take();
+
+        wait_past_timeout();
+
+        assert!(!q.confirm(id));
+    }
+
+    #[test]
+    fn job_rejected_on_late_confirm_can_be_taken_again() {
+        let mut q = Queue::with_timeout(SHORT);
+        let id = q.add("a".to_string());
+        q.take();
+
+        wait_past_timeout();
+        assert!(!q.confirm(id));
+
+        assert_eq!(q.take(), Some((id, "a".to_string())));
+    }
+
+    #[test]
+    fn confirm_of_other_job_does_not_return_fresh_ones() {
+        let mut q = Queue::with_timeout(Duration::from_secs(3600));
+        let first = q.add("a".to_string());
+        let second = q.add("b".to_string());
+        q.take();
+        q.take();
+
+        assert!(q.confirm(first));
+        assert!(q.confirm(second));
     }
 }
