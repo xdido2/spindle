@@ -1,23 +1,39 @@
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{HashMap, VecDeque},
+    time::{Duration, Instant},
+};
+
+const MAX_RETRY_ATTEMPTS: u8 = 3;
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Job {
     job_id: u64,
     payload: String,
+    tries: u8,
+    taken_at: Option<Instant>,
 }
 
 pub struct Queue {
     jobs: VecDeque<Job>, // I choose it because no shifting of elements when u get 0 indexed one.
     in_progress: HashMap<u64, Job>, // Needed for searching data when confirm command is asked
+    dead_jobs: Vec<Job>, // storing dead jobs(after 3 tries)
     next_id: u64,        // broker gives id
+    timeout: Duration,
 }
 
 // Need to implement 3 queue commands: add, take, confirm!
 impl Queue {
     pub fn new() -> Queue {
+        Queue::with_timeout(DEFAULT_TIMEOUT)
+    }
+
+    pub fn with_timeout(timeout: Duration) -> Queue {
         Queue {
             jobs: VecDeque::new(),
             in_progress: HashMap::new(),
+            dead_jobs: Vec::new(),
             next_id: 0,
+            timeout,
         }
     }
 
@@ -26,21 +42,49 @@ impl Queue {
         self.jobs.push_back(Job {
             job_id: self.next_id,
             payload,
+            tries: 0,
+            taken_at: None,
         });
 
         self.next_id
     }
 
     pub fn take(&mut self) -> Option<(u64, String)> {
+        self.requeue_expired();
+
         match self.jobs.pop_front() {
-            Some(job) => {
+            Some(mut job) => {
                 let job_id = job.job_id;
                 let job_payload = job.payload.clone();
+                job.tries += 1;
+                job.taken_at = Some(Instant::now());
                 self.in_progress.insert(job_id, job);
 
                 Some((job_id, job_payload))
             }
             None => None,
+        }
+    }
+
+    fn requeue_expired(&mut self) {
+        let mut expired = Vec::new();
+
+        for (&id, job) in &self.in_progress {
+            if let Some(t) = job.taken_at
+                && t.elapsed() >= self.timeout
+            {
+                expired.push(id);
+            }
+        }
+        expired.sort();
+        for id in expired {
+            if let Some(job) = self.in_progress.remove(&id) {
+                if job.tries >= MAX_RETRY_ATTEMPTS {
+                    self.dead_jobs.push(job);
+                } else {
+                    self.jobs.push_back(job);
+                }
+            }
         }
     }
 
@@ -122,5 +166,84 @@ mod tests {
         let id: u64 = q.add("a".to_string());
 
         assert!(!q.confirm(id));
+    }
+
+    const SHORT: Duration = Duration::from_millis(10);
+
+    fn wait_past_timeout() {
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
+    #[test]
+    fn expired_job_returns_to_queue_with_same_id() {
+        let mut q = Queue::with_timeout(SHORT);
+        q.add("a".to_string());
+        assert_eq!(q.take(), Some((1, "a".to_string())));
+
+        wait_past_timeout();
+
+        assert_eq!(q.take(), Some((1, "a".to_string())));
+    }
+
+    #[test]
+    fn job_within_timeout_is_not_returned() {
+        let mut q = Queue::with_timeout(Duration::from_secs(3600));
+        q.add("a".to_string());
+        q.take();
+
+        assert_eq!(q.take(), None);
+    }
+
+    #[test]
+    fn confirmed_job_is_not_returned_after_timeout() {
+        let mut q = Queue::with_timeout(SHORT);
+        let id = q.add("a".to_string());
+        q.take();
+        assert!(q.confirm(id));
+
+        wait_past_timeout();
+
+        assert_eq!(q.take(), None);
+    }
+
+    #[test]
+    fn expired_jobs_return_in_original_order() {
+        let mut q = Queue::with_timeout(SHORT);
+        q.add("a".to_string());
+        q.add("b".to_string());
+        q.take();
+        q.take();
+
+        wait_past_timeout();
+
+        assert_eq!(q.take(), Some((1, "a".to_string())));
+        assert_eq!(q.take(), Some((2, "b".to_string())));
+    }
+
+    #[test]
+    fn job_is_given_out_three_times_then_set_aside() {
+        let mut q = Queue::with_timeout(SHORT);
+        q.add("a".to_string());
+
+        for _ in 0..MAX_RETRY_ATTEMPTS {
+            assert_eq!(q.take(), Some((1, "a".to_string())));
+            wait_past_timeout();
+        }
+
+        assert_eq!(q.take(), None);
+        assert_eq!(q.dead_jobs.len(), 1);
+        assert_eq!(q.dead_jobs[0].job_id, 1);
+    }
+
+    #[test]
+    fn job_taken_again_after_expiry_can_be_confirmed() {
+        let mut q = Queue::with_timeout(SHORT);
+        let id = q.add("a".to_string());
+        q.take();
+
+        wait_past_timeout();
+        q.take();
+
+        assert!(q.confirm(id));
     }
 }
