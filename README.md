@@ -49,11 +49,46 @@ Commands are not case sensitive. Every line ends with `\n`.
 | `CONFIRM <id>` | Mark a taken job as done                | `OK` or `NOT_FOUND`                 |
 
 A bad command gets a reply that starts with `Err:`, and the connection stays
-open.
+open. The same goes for a change that could not be saved to disk: the reply is
+`Err:` and the change is not made.
+
+A taken job that is not confirmed within 30 seconds goes back to the queue.
+After 3 tries it is set aside and never handed out again.
+
+## Saving and restart
+
+Every change is written to the journal file `queue.log` (in the folder where
+the server was started) before it is made in memory and before the client gets
+a reply. One line is one event:
+
+```
+ADD 1 send the report
+TAKE 1
+CONFIRM 1
+```
+
+`REQUEUE <id>` and `DEAD <id>` are also written when a job expires, so the
+journal never depends on the clock.
+
+On start the server reads the journal and repeats the events, so after a crash
+or `kill -9` the queue is as it was:
+
+- waiting jobs are still waiting, confirmed jobs are gone, ids keep growing;
+- jobs that were taken but not confirmed stay taken, and their 30 seconds start
+  again from the restart;
+- a last line without `\n` is a write that was cut off: it is dropped;
+- a broken line anywhere else stops the server with a message that names the
+  line, instead of guessing.
+
+Delete `queue.log` to start with an empty queue. A power cut can still lose the
+last few events, because the file is not forced to disk after each write.
 
 ## How it works
 
-- `src/queue.rs`: the in-memory queue (add, take, confirm).
+- `src/queue.rs`: the queue (add, take, confirm, expiry) and the replay of the
+  journal on start.
+- `src/storage.rs`: the journal file, and how an event becomes a line and a line
+  becomes an event.
 - `src/commands.rs`: turns a text line into a command.
 - `src/handlers.rs`: runs a command on the queue and builds the reply.
 - `src/main.rs`: the TCP server. It reads lines from a client, passes each one
@@ -69,10 +104,5 @@ cargo test
 ```
 
 Stop any server running on port 8084 first, because the integration tests start
-their own copy.
-
-## Not done yet
-
-- Return a taken job to the queue if it is not confirmed in time, and set it
-  aside after 3 tries.
-- Save every change to a file so nothing is lost after a restart.
+their own copy. A copy started in a folder with an old `queue.log` replays it,
+so tests that expect an empty queue need a clean folder.
