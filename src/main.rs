@@ -34,6 +34,12 @@ fn main() {
 }
 
 fn handle_conn(stream: TcpStream, queue: &mut Queue) {
+    let peer = match stream.peer_addr() {
+        Ok(addr) => addr.to_string(),
+        Err(_) => "unknown".to_string(),
+    };
+    eprintln!("{peer} connected");
+
     // writer can borrow the same socket at once.
     let reader = BufReader::new(&stream);
     let mut writer = &stream;
@@ -42,10 +48,15 @@ fn handle_conn(stream: TcpStream, queue: &mut Queue) {
         let line = match line {
             Ok(line) => line,
             // Broken connection: drop this client only.
-            Err(_) => break,
+            Err(e) => {
+                eprintln!("[{peer}] read failed: {e}");
+                break;
+            }
         };
+        eprintln!("{peer}: {line}");
 
         let response = handle_line(&line, queue);
+        eprintln!("{peer}: {response}");
 
         // Every response ends with '\n' so the client can find its end.
         if writeln!(writer, "{response}").is_err() {
