@@ -4,21 +4,20 @@ use crate::queue::Queue;
 pub fn handle_line(line: &str, queue: &mut Queue) -> String {
     match parse_command(line) {
         Ok(cmd) => match cmd {
-            QueueCommands::Add(payload) => {
-                let id = queue.add(payload);
-                format!("OK {}", id)
-            }
-            QueueCommands::Take => match queue.take() {
-                Some((id, payload)) => format!("OK {} {}", id, payload),
-                None => "EMPTY".to_string(),
+            QueueCommands::Add(payload) => match queue.add(payload) {
+                Ok(id) => format!("OK {}", id),
+                Err(e) => format!("Err: job was not saved: {}", e),
             },
-            QueueCommands::Confirm(id) => {
-                if queue.confirm(id) {
-                    "OK".to_string()
-                } else {
-                    "NOT_FOUND".to_string()
-                }
-            }
+            QueueCommands::Take => match queue.take() {
+                Ok(Some((id, payload))) => format!("OK {} {}", id, payload),
+                Ok(None) => "EMPTY".to_string(),
+                Err(e) => format!("Err: take was not saved: {}", e),
+            },
+            QueueCommands::Confirm(id) => match queue.confirm(id) {
+                Ok(true) => "OK".to_string(),
+                Ok(false) => "NOT_FOUND".to_string(),
+                Err(e) => format!("Err: confirm was not saved: {}", e),
+            },
         },
         Err(msg) => format!("Err: {}", msg),
     }

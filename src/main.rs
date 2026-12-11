@@ -9,11 +9,20 @@ use queue::Queue;
 mod commands;
 mod handlers;
 mod queue;
+mod storage;
+
+const LOG_PATH: &str = "queue.log";
 
 fn main() {
     let listener = TcpListener::bind("127.0.0.1:8084").unwrap();
 
-    let mut queue = Queue::new();
+    let mut queue = match Queue::open(LOG_PATH) {
+        Ok(queue) => queue,
+        Err(e) => {
+            eprintln!("cannot open journal: {e}");
+            std::process::exit(1);
+        }
+    };
 
     for stream in listener.incoming() {
         match stream {
