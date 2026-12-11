@@ -1,5 +1,5 @@
 use crate::commands::{QueueCommands, parse_command};
-use crate::queue::Queue;
+use crate::queue::{ConfirmResult, Queue};
 
 pub fn handle_line(line: &str, queue: &mut Queue) -> String {
     match parse_command(line) {
@@ -14,8 +14,9 @@ pub fn handle_line(line: &str, queue: &mut Queue) -> String {
                 Err(e) => format!("Err: take was not saved: {}", e),
             },
             QueueCommands::Confirm(id) => match queue.confirm(id) {
-                Ok(true) => "OK".to_string(),
-                Ok(false) => "NOT_FOUND".to_string(),
+                Ok(ConfirmResult::Confirmed) => "OK".to_string(),
+                Ok(ConfirmResult::Expired) => "EXPIRED".to_string(),
+                Ok(ConfirmResult::NotFound) => "NOT_FOUND".to_string(),
                 Err(e) => format!("Err: confirm was not saved: {}", e),
             },
         },
@@ -86,6 +87,18 @@ mod tests {
         handle_line("ADD a", &mut q);
 
         assert_eq!(handle_line("CONFIRM 1", &mut q), "NOT_FOUND");
+    }
+
+    #[test]
+    fn late_confirm_returns_expired() {
+        let mut q = Queue::with_timeout(std::time::Duration::from_millis(10));
+        handle_line("ADD a", &mut q);
+        handle_line("TAKE", &mut q);
+
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        assert_eq!(handle_line("CONFIRM 1", &mut q), "EXPIRED");
+        assert_eq!(handle_line("CONFIRM 2", &mut q), "NOT_FOUND");
     }
 
     #[test]

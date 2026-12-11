@@ -2,6 +2,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io,
     io::Write,
+    path::Path,
 };
 
 pub struct LogJurnal {
@@ -16,13 +17,19 @@ impl LogJurnal {
     }
 
     pub fn write(&mut self, event: &LogJobEvent) -> io::Result<()> {
-        writeln!(self.file, "{}", encode_event(event))?;
+        // line + '\n' in one write, crash can cut only this line
+        let mut line = encode_event(event);
+        line.push('\n');
+        self.file.write_all(line.as_bytes())?;
+
+        // wait till line is really on disk, not in OS cache (power cut safe)
+        self.file.sync_data()?;
 
         Ok(())
     }
 }
 
-// Reads every event from the journal, oldest first.
+// reads all events from journal, oldest first
 pub fn load_events(path: &str) -> io::Result<Vec<LogJobEvent>> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
@@ -55,6 +62,31 @@ pub fn load_events(path: &str) -> io::Result<Vec<LogJobEvent>> {
     Ok(events)
 }
 
+// swaps journal with new events in one step, after crash u have old file or new, never half
+pub fn rewrite_journal(path: &str, events: &[LogJobEvent]) -> io::Result<()> {
+    let mut text = String::new();
+    for event in events {
+        text.push_str(&encode_event(event));
+        text.push('\n');
+    }
+
+    // write new journal to tmp file and push it to disk
+    let tmp_path = format!("{path}.tmp");
+    let mut tmp = File::create(&tmp_path)?;
+    tmp.write_all(text.as_bytes())?;
+    tmp.sync_all()?;
+
+    // rename is atomic, name points to old or new file
+    fs::rename(&tmp_path, path)?;
+
+    // rename changes folder, so sync folder too
+    let dir = match Path::new(path).parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    File::open(dir)?.sync_all()
+}
+
 pub fn invalid_data(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
@@ -65,6 +97,7 @@ pub enum LogJobEvent {
     Confirm(u64),
     Requeue(u64),
     Dead(u64),
+    LastId(u64), // last given id, so ids don't start from 1 after rewrite
 }
 
 pub fn encode_event(event: &LogJobEvent) -> String {
@@ -74,6 +107,7 @@ pub fn encode_event(event: &LogJobEvent) -> String {
         LogJobEvent::Confirm(job_id) => format!("CONFIRM {}", job_id),
         LogJobEvent::Requeue(job_id) => format!("REQUEUE {}", job_id),
         LogJobEvent::Dead(job_id) => format!("DEAD {}", job_id),
+        LogJobEvent::LastId(job_id) => format!("LAST_ID {}", job_id),
     }
 }
 
@@ -97,6 +131,7 @@ pub fn decode_event(line: &str) -> Result<LogJobEvent, String> {
         "CONFIRM" => Ok(LogJobEvent::Confirm(parse_id(arg)?)),
         "REQUEUE" => Ok(LogJobEvent::Requeue(parse_id(arg)?)),
         "DEAD" => Ok(LogJobEvent::Dead(parse_id(arg)?)),
+        "LAST_ID" => Ok(LogJobEvent::LastId(parse_id(arg)?)),
         other => Err(format!("Unknown command: {}", other)),
     }
 }
@@ -143,6 +178,35 @@ mod tests {
     #[test]
     fn dead_is_encoded() {
         assert_eq!(encode_event(&LogJobEvent::Dead(4)), "DEAD 4");
+    }
+
+    #[test]
+    fn last_id_is_encoded() {
+        assert_eq!(encode_event(&LogJobEvent::LastId(5)), "LAST_ID 5");
+    }
+
+    #[test]
+    fn last_id_is_decoded() {
+        assert!(matches!(
+            decode_event("LAST_ID 5"),
+            Ok(LogJobEvent::LastId(5))
+        ));
+        assert!(decode_event("LAST_ID").is_err());
+    }
+
+    #[test]
+    fn rewrite_puts_new_lines_in_place_and_leaves_no_tmp_file() {
+        let path = std::env::temp_dir()
+            .join(format!("spindle-{}-rewrite.log", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        fs::write(&path, "ADD 1 a\nTAKE 1\nCONFIRM 1\n").unwrap();
+
+        rewrite_journal(&path, &[LogJobEvent::LastId(1)]).unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "LAST_ID 1\n");
+        assert!(!Path::new(&format!("{path}.tmp")).exists());
+        let _ = fs::remove_file(&path);
     }
 
     #[test]
@@ -210,6 +274,7 @@ mod tests {
             LogJobEvent::Confirm(3),
             LogJobEvent::Requeue(4),
             LogJobEvent::Dead(u64::MAX),
+            LogJobEvent::LastId(6),
         ];
 
         for event in &events {

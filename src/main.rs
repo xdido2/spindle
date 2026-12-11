@@ -27,7 +27,7 @@ fn main() {
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => handle_conn(stream, &mut queue),
-            // A failed accept must not kill the server.
+            // bad accept shouldn't kill the server
             Err(e) => eprintln!("accept failed: {e}"),
         }
     }
@@ -47,7 +47,7 @@ fn handle_conn(stream: TcpStream, queue: &mut Queue) {
     for line in reader.lines() {
         let line = match line {
             Ok(line) => line,
-            // Broken connection: drop this client only.
+            // broken connection, drop only this client
             Err(e) => {
                 eprintln!("[{peer}] read failed: {e}");
                 break;
@@ -58,7 +58,7 @@ fn handle_conn(stream: TcpStream, queue: &mut Queue) {
         let response = handle_line(&line, queue);
         eprintln!("{peer}: {response}");
 
-        // Every response ends with '\n' so the client can find its end.
+        // '\n' at the end, so client knows where reply ends
         if writeln!(writer, "{response}").is_err() {
             break;
         }
