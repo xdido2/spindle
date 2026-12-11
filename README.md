@@ -46,14 +46,16 @@ Commands are not case sensitive. Every line ends with `\n`.
 |----------------|-----------------------------------------|-------------------------------------|
 | `ADD <text>`   | Put a job in the queue                  | `OK <id>`                           |
 | `TAKE`         | Take the oldest job                     | `OK <id> <text>` or `EMPTY`         |
-| `CONFIRM <id>` | Mark a taken job as done                | `OK` or `NOT_FOUND`                 |
+| `CONFIRM <id>` | Mark a taken job as done                | `OK`, `EXPIRED` or `NOT_FOUND`      |
 
 A bad command gets a reply that starts with `Err:`, and the connection stays
 open. The same goes for a change that could not be saved to disk: the reply is
 `Err:` and the change is not made.
 
 A taken job that is not confirmed within 30 seconds goes back to the queue.
-After 3 tries it is set aside and never handed out again.
+After 3 tries it is set aside and never handed out again. A `CONFIRM` that
+comes after the 30 seconds gets `EXPIRED`; `NOT_FOUND` means the id is unknown,
+was never taken, or is already confirmed.
 
 ## Saving and restart
 
@@ -80,8 +82,16 @@ or `kill -9` the queue is as it was:
 - a broken line anywhere else stops the server with a message that names the
   line, instead of guessing.
 
-Delete `queue.log` to start with an empty queue. A power cut can still lose the
-last few events, because the file is not forced to disk after each write.
+Each line is forced to disk (`sync_data`) before the reply, so a confirmed
+change survives a power cut too, not only a killed process.
+
+On start, after the replay, the journal is compacted when the current state
+fits in fewer lines: finished history is dropped and only the events that give
+the same state are kept. `LAST_ID <id>` keeps ids growing when the newest jobs
+are already gone. The new journal is written to `queue.log.tmp`, synced and
+renamed over the old one, so a crash leaves either the old file or the new one.
+
+Delete `queue.log` to start with an empty queue.
 
 ## How it works
 
