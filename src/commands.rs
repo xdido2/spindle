@@ -1,4 +1,6 @@
 pub enum QueueCommands {
+    Ping,
+
     Add(String),
     Take,
     Confirm(u64),
@@ -23,6 +25,7 @@ pub fn parse_command(raw_cmd: &str) -> Result<QueueCommands, String> {
             Ok(id) => Ok(QueueCommands::Confirm(id)),
             Err(_) => Err(format!("Incorrect ID: '{}'", arg)),
         },
+        "PING" => Ok(QueueCommands::Ping),
         _ => Err(format!("Unknown Command: '{}'", cmd)),
     }
 }
@@ -34,6 +37,16 @@ mod tests {
     #[test]
     fn take_is_parsed() {
         assert!(matches!(parse_command("TAKE"), Ok(QueueCommands::Take)));
+    }
+
+    #[test]
+    fn ping_is_parsed() {
+        assert!(matches!(parse_command("PING"), Ok(QueueCommands::Ping)));
+        assert!(matches!(parse_command("ping"), Ok(QueueCommands::Ping)));
+        assert!(matches!(
+            parse_command("  PiNg \r\n"),
+            Ok(QueueCommands::Ping)
+        ));
     }
 
     #[test]

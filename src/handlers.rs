@@ -4,6 +4,7 @@ use crate::queue::{ConfirmResult, Queue};
 pub fn handle_line(line: &str, queue: &mut Queue) -> String {
     match parse_command(line) {
         Ok(cmd) => match cmd {
+            QueueCommands::Ping => "PONG".to_string(),
             QueueCommands::Add(payload) => match queue.add(payload) {
                 Ok(id) => format!("OK {}", id),
                 Err(e) => format!("Err: job was not saved: {}", e),
@@ -27,6 +28,26 @@ pub fn handle_line(line: &str, queue: &mut Queue) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ping_returns_pong() {
+        let mut q = Queue::new();
+
+        assert_eq!(handle_line("PING", &mut q), "PONG");
+        assert_eq!(handle_line("ping\r\n", &mut q), "PONG");
+    }
+
+    #[test]
+    fn ping_does_not_touch_queue() {
+        let mut q = Queue::new();
+        handle_line("ADD a", &mut q);
+
+        handle_line("PING", &mut q);
+
+        // job is still waiting, and the next id was not used up by PING
+        assert_eq!(handle_line("ADD b", &mut q), "OK 2");
+        assert_eq!(handle_line("TAKE", &mut q), "OK 1 a");
+    }
 
     #[test]
     fn add_returns_ok_with_id() {

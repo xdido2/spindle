@@ -47,6 +47,7 @@ Commands are not case sensitive. Every line ends with `\n`.
 | `ADD <text>`   | Put a job in the queue                  | `OK <id>`                           |
 | `TAKE`         | Take the oldest job                     | `OK <id> <text>` or `EMPTY`         |
 | `CONFIRM <id>` | Mark a taken job as done                | `OK`, `EXPIRED` or `NOT_FOUND`      |
+| `PING`         | Check that the server is alive          | `PONG`                              |
 
 A bad command gets a reply that starts with `Err:`, and the connection stays
 open. The same goes for a change that could not be saved to disk: the reply is
