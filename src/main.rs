@@ -13,8 +13,20 @@ mod storage;
 
 const LOG_PATH: &str = "queue.log";
 
+const BANNER: &str = r"
+███████╗██████╗ ██╗███╗   ██╗██████╗ ██╗     ███████╗
+██╔════╝██╔══██╗██║████╗  ██║██╔══██╗██║     ██╔════╝
+███████╗██████╔╝██║██╔██╗ ██║██║  ██║██║     █████╗
+╚════██║██╔═══╝ ██║██║╚██╗██║██║  ██║██║     ██╔══╝
+███████║██║     ██║██║ ╚████║██████╔╝███████╗███████╗
+╚══════╝╚═╝     ╚═╝╚═╝  ╚═══╝╚═════╝ ╚══════╝╚══════╝
+";
+
 fn main() {
-    let listener = TcpListener::bind("127.0.0.1:8084").unwrap();
+    eprintln!("{BANNER}");
+    eprintln!("  job queue server, v{}\n", env!("CARGO_PKG_VERSION"));
+
+    let listener = TcpListener::bind("0.0.0.0:8084").unwrap();
 
     let mut queue = match Queue::open(LOG_PATH) {
         Ok(queue) => queue,
