@@ -1,5 +1,6 @@
 """Python client for the spindle job queue."""
 
+from spindle._async import AsyncSpindle
 from spindle._jobs import Job, Task, current_job
 from spindle._protocol import (
     AuthError,
@@ -12,6 +13,7 @@ from spindle._protocol import (
 from spindle._sync import Spindle
 
 __all__ = [
+    "AsyncSpindle",
     "AuthError",
     "DeadJob",
     "Job",

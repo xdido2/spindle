@@ -166,8 +166,11 @@ def test_connection_closed_by_the_server_is_not_used(start_server: StartServer) 
     queue.add("send")
     time.sleep(1.5)
     queue.add("send")
-    # one attempt each: the dead connection was seen before sending
     assert proxy.commands == ["PING", "ADD", "PING", "ADD"]
+
+    time.sleep(1.5)
+    _, lost = queue._ask("STATS")
+    assert not lost  # the dead connection was seen before sending, not after
 
 
 def test_server_full_of_clients(start_server: StartServer) -> None:
@@ -222,19 +225,33 @@ def test_fork_does_not_share_connections(server: Server) -> None:
     queue = Spindle(server.addr)
     queue.add("parent")
 
+    pipe_out, pipe_in = os.pipe()
     children = []
-    for _ in range(4):
+    for child in range(4):
         pid = os.fork()
         if pid == 0:
             try:
-                ok = all(queue.add("child", n=n) for n in range(10))
-            except BaseException:
-                ok = False
-            os._exit(0 if ok else 1)
+                for n in range(10):
+                    os.write(
+                        pipe_in, f"{child} {n} {queue.add('send', child=child, n=n)}\n".encode()
+                    )
+                os._exit(0)
+            finally:
+                os._exit(1)
         children.append(pid)
-    ids = [queue.add("parent") for _ in range(10)]
+    assert queue.add("parent") > 1
 
     for pid in children:
         assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
-    assert queue.stats().waiting == 51
-    assert len(set(ids)) == 10
+    os.close(pipe_in)
+    with os.fdopen(pipe_out) as lines:
+        told = {tuple(map(int, line.split())) for line in lines}
+
+    # everybody got replies to their own commands, not to the ones of a brother
+    in_queue = set()
+    while taken := take(queue):
+        job = decode_job(*taken)
+        if job.name == "send":
+            in_queue.add((job.args["child"], job.args["n"], job.id))
+    assert len(told) == 40
+    assert told == in_queue
