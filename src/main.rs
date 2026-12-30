@@ -1,17 +1,20 @@
 use std::{
-    io::{BufReader, prelude::*},
+    io::{BufReader, Write},
     net::{TcpListener, TcpStream},
 };
 
 use handlers::handle_line;
 use queue::Queue;
+use reader::{Line, read_line};
 
 mod commands;
 mod handlers;
 mod queue;
+mod reader;
 mod storage;
 
 const LOG_PATH: &str = "queue.log";
+const MAX_LINE: usize = 1024 * 1024;
 
 const BANNER: &str = r"
 ███████╗██████╗ ██╗███╗   ██╗██████╗ ██╗     ███████╗
@@ -53,28 +56,35 @@ fn handle_conn(stream: TcpStream, queue: &mut Queue) {
     eprintln!("{peer} connected");
 
     // writer can borrow the same socket at once.
-    let reader = BufReader::new(&stream);
+    let mut reader = BufReader::new(&stream);
     let mut writer = &stream;
 
-    for line in reader.lines() {
-        let line = match line {
-            Ok(line) => line,
+    loop {
+        let line = match read_line(&mut reader, MAX_LINE) {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
             // broken connection, drop only this client
             Err(e) => {
                 eprintln!("[{peer}] read failed: {e}");
                 break;
             }
         };
-        eprintln!("{peer}: {line}");
 
-        let response = handle_line(&line, queue);
+        let response = match line {
+            Line::Text(line) => {
+                eprintln!("{peer}: {line}");
+                handle_line(&line, queue)
+            }
+            Line::TooLong => format!("Err: line is longer than {MAX_LINE} bytes"),
+            Line::NotUtf8 => "Err: line is not valid UTF-8".to_string(),
+        };
+        eprintln!("{peer}: {response}");
+
         // no reply here: change can be on disk or not, restart reads the truth
         if queue.is_broken() {
             eprintln!("journal is broken, stopping: {response}");
             std::process::exit(1);
         }
-        eprintln!("{peer}: {response}");
-
         // '\n' at the end, so client knows where reply ends
         if writeln!(writer, "{response}").is_err() {
             break;

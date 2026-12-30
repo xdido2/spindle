@@ -104,7 +104,11 @@ impl Client {
     }
 
     fn send_raw(&mut self, text: &str) {
-        self.writer.write_all(text.as_bytes()).unwrap();
+        self.send_bytes(text.as_bytes());
+    }
+
+    fn send_bytes(&mut self, bytes: &[u8]) {
+        self.writer.write_all(bytes).unwrap();
     }
 
     fn try_read_line(&mut self) -> io::Result<String> {
@@ -211,16 +215,51 @@ fn queue_state_survives_a_reconnect() {
 }
 
 #[test]
-fn client_closing_mid_line_does_not_kill_the_server() {
+fn command_cut_by_a_disconnect_is_not_executed() {
     let _server = Server::start();
 
-    let mut broken = Client::connect();
-    broken.send_raw("ADD jo");
-    drop(broken);
+    let mut client = Client::connect();
+    for n in 1..=12 {
+        assert_eq!(client.request("ADD x"), format!("OK {n}"));
+        client.request("TAKE");
+    }
+
+    // it wanted to say CONFIRM 12
+    client.send_raw("CONFIRM 1");
+    drop(client);
 
     let mut next = Client::connect();
-    assert!(!next.request("TAKE").is_empty());
-    assert!(next.request("ADD alive").starts_with("OK"));
+    assert_eq!(next.request("CONFIRM 1"), "OK");
+}
+
+#[test]
+fn too_long_line_gets_an_error_and_keeps_the_connection() {
+    let _server = Server::start();
+    let mut client = Client::connect();
+
+    client.send_raw("ADD ");
+    for _ in 0..3 {
+        client.send_bytes(&[b'x'; 1024 * 1024]);
+    }
+    client.send_raw("\n");
+
+    assert!(client.read_line().starts_with("Err: line is longer"));
+    assert_eq!(client.request("TAKE"), "EMPTY");
+}
+
+#[test]
+fn bad_utf8_gets_an_error_and_keeps_the_connection() {
+    let _server = Server::start();
+    let mut client = Client::connect();
+
+    client.send_bytes(b"ADD \xff\xfe\n");
+
+    assert!(
+        client
+            .read_line()
+            .starts_with("Err: line is not valid UTF-8")
+    );
+    assert_eq!(client.request("TAKE"), "EMPTY");
 }
 
 #[test]
