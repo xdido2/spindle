@@ -5,27 +5,83 @@ use std::{
     path::Path,
 };
 
+// what journal needs from a file, tests put a broken disk here
+pub trait Disk: Send {
+    fn append(&mut self, bytes: &[u8]) -> io::Result<()>;
+    fn sync(&mut self) -> io::Result<()>;
+    fn cut(&mut self, len: u64) -> io::Result<()>;
+}
+
+impl Disk for File {
+    fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.write_all(bytes)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.sync_data()
+    }
+
+    fn cut(&mut self, len: u64) -> io::Result<()> {
+        self.set_len(len)
+    }
+}
+
 pub struct LogJurnal {
-    file: File,
+    file: Box<dyn Disk>,
+    len: u64, // bytes of whole lines, a failed write is cut back to here
+    broken: bool,
 }
 
 impl LogJurnal {
     pub fn open(path: &str) -> io::Result<LogJurnal> {
+        let is_new = !Path::new(path).exists();
         let file = OpenOptions::new().create(true).append(true).open(path)?;
+        if is_new {
+            sync_dir(path)?;
+        }
 
-        Ok(LogJurnal { file })
+        let len = file.metadata()?.len();
+        Ok(LogJurnal::with_disk(Box::new(file), len))
+    }
+
+    pub fn with_disk(file: Box<dyn Disk>, len: u64) -> LogJurnal {
+        LogJurnal {
+            file,
+            len,
+            broken: false,
+        }
     }
 
     pub fn write(&mut self, event: &LogJobEvent) -> io::Result<()> {
+        if self.broken {
+            return Err(io::Error::other("journal is broken"));
+        }
+
         // line + '\n' in one write, crash can cut only this line
         let mut line = encode_event(event);
         line.push('\n');
-        self.file.write_all(line.as_bytes())?;
+        if let Err(e) = self.file.append(line.as_bytes()) {
+            // half of the line can be in the file, next line must not glue to it
+            if self.file.cut(self.len).is_err() {
+                self.broken = true;
+            }
+            return Err(e);
+        }
 
         // wait till line is really on disk, not in OS cache (power cut safe)
-        self.file.sync_data()?;
+        if let Err(e) = self.file.sync() {
+            // nobody knows now if this line is on disk or not
+            self.broken = true;
+            return Err(e);
+        }
 
+        self.len += line.len() as u64;
         Ok(())
+    }
+
+    // true = file and memory can differ, only a restart (replay) fixes it
+    pub fn is_broken(&self) -> bool {
+        self.broken
     }
 }
 
@@ -80,6 +136,11 @@ pub fn rewrite_journal(path: &str, events: &[LogJobEvent]) -> io::Result<()> {
     fs::rename(&tmp_path, path)?;
 
     // rename changes folder, so sync folder too
+    sync_dir(path)
+}
+
+// makes a new or renamed file name survive a power cut
+fn sync_dir(path: &str) -> io::Result<()> {
     let dir = match Path::new(path).parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),
@@ -118,9 +179,7 @@ pub fn decode_event(line: &str) -> Result<LogJobEvent, String> {
 
     match cmd.to_uppercase().as_str() {
         "ADD" => {
-            let (id, payload) = arg
-                .split_once(" ")
-                .ok_or(format!("ADD expected '<id> <payload>'"))?;
+            let (id, payload) = arg.split_once(" ").ok_or("ADD expected '<id> <payload>'")?;
             let id = id
                 .trim()
                 .parse()
@@ -139,12 +198,130 @@ pub fn decode_event(line: &str) -> Result<LogJobEvent, String> {
 fn parse_id(arg: &str) -> Result<u64, String> {
     arg.trim()
         .parse()
-        .map_err(|_| format! {"bad job id: {}", arg})
+        .map_err(|_| format!("bad job id: {}", arg))
+}
+
+// disk that fails on demand, its bytes stay visible to the test
+#[cfg(test)]
+pub mod fake_disk {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    pub struct State {
+        pub bytes: Vec<u8>,
+        pub room: Option<usize>, // free bytes left, None = endless
+        pub sync_fails: bool,
+        pub cut_fails: bool,
+    }
+
+    #[derive(Clone, Default)]
+    pub struct FakeDisk(pub Arc<Mutex<State>>);
+
+    impl FakeDisk {
+        pub fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().bytes.clone()).unwrap()
+        }
+    }
+
+    impl Disk for FakeDisk {
+        fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+            let mut disk = self.0.lock().unwrap();
+            let fits = disk.room.unwrap_or(bytes.len()).min(bytes.len());
+            disk.bytes.extend_from_slice(&bytes[..fits]);
+            if let Some(room) = &mut disk.room {
+                *room -= fits;
+            }
+            if fits < bytes.len() {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            Ok(())
+        }
+
+        fn sync(&mut self) -> io::Result<()> {
+            if self.0.lock().unwrap().sync_fails {
+                return Err(io::Error::other("sync failed"));
+            }
+            Ok(())
+        }
+
+        fn cut(&mut self, len: u64) -> io::Result<()> {
+            let mut disk = self.0.lock().unwrap();
+            if disk.cut_fails {
+                return Err(io::Error::other("cut failed"));
+            }
+            disk.bytes.truncate(len as usize);
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::fake_disk::FakeDisk;
     use super::*;
+
+    #[test]
+    fn half_written_line_is_cut_back_and_the_next_one_is_clean() {
+        let disk = FakeDisk::default();
+        let mut journal = LogJurnal::with_disk(Box::new(disk.clone()), 0);
+        journal
+            .write(&LogJobEvent::Add(1, "a".to_string()))
+            .unwrap();
+
+        disk.0.lock().unwrap().room = Some(5);
+        let big = LogJobEvent::Add(2, "bbbbbbbb".to_string());
+        assert_eq!(
+            journal.write(&big).unwrap_err().kind(),
+            io::ErrorKind::StorageFull
+        );
+        assert!(!journal.is_broken());
+        assert_eq!(disk.text(), "ADD 1 a\n");
+
+        disk.0.lock().unwrap().room = None;
+        journal
+            .write(&LogJobEvent::Add(2, "c".to_string()))
+            .unwrap();
+        assert_eq!(disk.text(), "ADD 1 a\nADD 2 c\n");
+    }
+
+    #[test]
+    fn failed_cut_breaks_the_journal() {
+        let disk = FakeDisk::default();
+        let mut journal = LogJurnal::with_disk(Box::new(disk.clone()), 0);
+        disk.0.lock().unwrap().room = Some(3);
+        disk.0.lock().unwrap().cut_fails = true;
+
+        assert!(journal.write(&LogJobEvent::Take(1)).is_err());
+        assert!(journal.is_broken());
+
+        // disk is fine again, but nothing can be glued to the torn line
+        disk.0.lock().unwrap().room = None;
+        assert!(journal.write(&LogJobEvent::Take(1)).is_err());
+        assert_eq!(disk.text(), "TAK");
+    }
+
+    #[test]
+    fn failed_sync_breaks_the_journal() {
+        let disk = FakeDisk::default();
+        let mut journal = LogJurnal::with_disk(Box::new(disk.clone()), 0);
+        disk.0.lock().unwrap().sync_fails = true;
+
+        assert!(journal.write(&LogJobEvent::Take(1)).is_err());
+        assert!(journal.is_broken());
+    }
+
+    #[test]
+    fn reopened_journal_knows_its_length() {
+        let path = std::env::temp_dir()
+            .join(format!("spindle-{}-reopen.log", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        fs::write(&path, "ADD 1 a\n").unwrap();
+
+        assert_eq!(LogJurnal::open(&path).unwrap().len, 8);
+        let _ = fs::remove_file(&path);
+    }
 
     #[test]
     fn add_is_encoded_with_id_and_payload() {

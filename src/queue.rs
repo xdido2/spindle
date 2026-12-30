@@ -154,20 +154,26 @@ impl Queue {
     }
 
     pub fn add(&mut self, payload: String) -> io::Result<u64> {
-        self.next_id += 1;
+        let job_id = self.next_id + 1;
 
         if let Some(lj) = &mut self.log_jurnal {
-            lj.write(&LogJobEvent::Add(self.next_id, payload.clone()))?;
+            lj.write(&LogJobEvent::Add(job_id, payload.clone()))?;
         }
 
+        self.next_id = job_id;
         self.jobs.push_back(Job {
-            job_id: self.next_id,
+            job_id,
             payload,
             tries: 0,
             taken_at: None,
         });
 
-        Ok(self.next_id)
+        Ok(job_id)
+    }
+
+    // journal can't be trusted anymore, server must stop and replay it
+    pub fn is_broken(&self) -> bool {
+        self.log_jurnal.as_ref().is_some_and(LogJurnal::is_broken)
     }
 
     pub fn take(&mut self) -> io::Result<Option<(u64, String)>> {
@@ -276,6 +282,41 @@ fn push_tries(events: &mut Vec<LogJobEvent>, job: &Job) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::fake_disk::FakeDisk;
+
+    fn queue_on(disk: &FakeDisk) -> Queue {
+        let mut q = Queue::new();
+        q.log_jurnal = Some(LogJurnal::with_disk(Box::new(disk.clone()), 0));
+        q
+    }
+
+    #[test]
+    fn full_disk_changes_nothing_and_queue_works_when_there_is_room() {
+        let disk = FakeDisk::default();
+        let mut q = queue_on(&disk);
+        q.add("a".to_string()).unwrap();
+
+        disk.0.lock().unwrap().room = Some(4);
+        assert!(q.add("lost".to_string()).is_err());
+        assert!(q.take().is_err());
+        assert!(!q.is_broken());
+
+        disk.0.lock().unwrap().room = None;
+        assert_eq!(q.add("b".to_string()).unwrap(), 2);
+        assert_eq!(q.take().unwrap(), Some((1, "a".to_string())));
+        assert_eq!(disk.text(), "ADD 1 a\nADD 2 b\nTAKE 1\n");
+    }
+
+    #[test]
+    fn failed_sync_marks_the_queue_broken() {
+        let disk = FakeDisk::default();
+        let mut q = queue_on(&disk);
+        assert!(!q.is_broken());
+
+        disk.0.lock().unwrap().sync_fails = true;
+        assert!(q.add("a".to_string()).is_err());
+        assert!(q.is_broken());
+    }
 
     #[test]
     fn take_returns_jobs_in_fifo_order() {

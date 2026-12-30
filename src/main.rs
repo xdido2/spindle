@@ -68,6 +68,11 @@ fn handle_conn(stream: TcpStream, queue: &mut Queue) {
         eprintln!("{peer}: {line}");
 
         let response = handle_line(&line, queue);
+        // no reply here: change can be on disk or not, restart reads the truth
+        if queue.is_broken() {
+            eprintln!("journal is broken, stopping: {response}");
+            std::process::exit(1);
+        }
         eprintln!("{peer}: {response}");
 
         // '\n' at the end, so client knows where reply ends
