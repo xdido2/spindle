@@ -212,8 +212,10 @@ when you restore it.
 
 ## The journal
 
-Every change is written to the journal and forced to disk before it is made in
-memory and before the client gets a reply. One line is one event:
+Every change is written to the journal before it is made in memory, and forced to
+disk before the client gets a reply. Changes that come while the disk is busy
+share the next sync. A reply about a change of another client, `EMPTY` for
+example, waits for the disk too. One line is one event:
 
 ```
 ADD 1 send the report
@@ -229,9 +231,18 @@ On start the server repeats the events:
 - waiting jobs are waiting, confirmed jobs are gone, ids keep growing;
 - taken jobs stay taken with the same try number, and their time starts again;
 - a last line without `\n` is a write that was cut off: it is dropped;
+- byte `0xFF` before the last line is a write that a power cut stopped halfway.
+  Nobody got `OK` for it and for the lines after it, so they are dropped, and the
+  full file is kept as `queue.log.damaged`;
 - a broken line anywhere else stops the server with a message that names the
   line. It is never skipped: put back a good copy of the file, or move it away
   to start with an empty queue.
+
+While clients work, the file has up to 256 KiB of free place after the last line,
+filled with bytes `0xFF`: a disk syncs a line much faster when the file doesn't
+grow. After a second or two without changes this place is given back, and the
+file is a clean text again. To read it before that:
+`LC_ALL=C tr -d '\377' < queue.log`.
 
 If a write fails halfway, the file is cut back to the last whole line. If even
 that fails, or the disk does not confirm the write, the server stops without a
@@ -262,10 +273,11 @@ then.
 
 - One queue for one server. For different kinds of jobs start several servers
   with their own port and journal.
-- Changes go to disk one by one, so the disk sets the speed. On a MacBook it is
-  200 to 300 changes a second, and one job is three changes (`ADD`, `TAKE`,
-  `CONFIRM`), so 70 to 100 jobs a second. More clients don't make it faster.
-  Measure it on your own server.
+- One client waits for the disk on every change, and one job is three changes
+  (`ADD`, `TAKE`, `CONFIRM`). Clients who wait together share one sync, so more
+  clients make it faster. Jobs a second with 1, 8 and 64 clients: about 360, 1500
+  and 11000 on a small Linux server with a SATA SSD, 75, 300 and 2300 on a
+  MacBook. Measure it on your own server.
 - One machine, no replication.
 - Linux and macOS only.
 
@@ -280,6 +292,7 @@ then.
 - `src/queue.rs`: the queue. `apply` is the only place where jobs change, both
   for live commands and for the replay.
 - `src/storage.rs`: the journal file.
+- `src/saver.rs`: one sync of the disk for all clients who wait.
 - `src/logging.rs`: log lines.
 
 ## Test

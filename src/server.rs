@@ -17,6 +17,7 @@ use crate::{
     logging::log,
     queue::Queue,
     reader::{Line, read_line},
+    saver::Saver,
 };
 
 // client that doesn't read its replies is dropped after this
@@ -31,6 +32,7 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Server {
     config: Config,
     queue: Mutex<Queue>,
+    saver: Saver,
     clients: AtomicUsize,
 }
 
@@ -39,6 +41,7 @@ impl Server {
         Server {
             config,
             queue: Mutex::new(queue),
+            saver: Saver::default(),
             clients: AtomicUsize::new(0),
         }
     }
@@ -67,6 +70,7 @@ impl Server {
 
     fn watch_journal(&self) {
         let mut last_problem = String::new();
+        let mut last_change = 0;
         loop {
             thread::sleep(JOURNAL_CHECK_PAUSE);
 
@@ -75,6 +79,11 @@ impl Server {
                 Ok(()) => String::new(),
                 Err(e) => format!("journal cannot be saved: {e}"),
             };
+            // nobody works for a second
+            if queue.last_change() == last_change {
+                queue.trim_journal();
+            }
+            last_change = queue.last_change();
             if queue.is_broken() {
                 stop("journal is broken");
             }
@@ -169,7 +178,28 @@ impl Server {
                 result.err().unwrap_or_default()
             ));
         }
+        let change = queue.last_change();
+        drop(queue);
+
+        // Every reply waits, EMPTY and NOT_FOUND too: they can be about a change
+        // of other client that is not on disk yet
+        if let Err(e) = self.saver.wait(change, || self.sync_journal()) {
+            stop(&format!("journal is broken: {e}"));
+        }
         result
+    }
+
+    // gives number of the last change that is on disk now
+    fn sync_journal(&self) -> io::Result<u64> {
+        let queue = self.lock_queue();
+        let (change, disk) = (queue.last_change(), queue.journal_disk());
+        // others can use the queue while the disk works
+        drop(queue);
+
+        if let Some(disk) = disk {
+            disk.sync()?;
+        }
+        Ok(change)
     }
 
     fn lock_queue(&self) -> MutexGuard<'_, Queue> {
@@ -248,4 +278,129 @@ impl Drop for Seat {
 fn without_payload(reply: &str) -> String {
     let words: Vec<&str> = reply.split(' ').take(3).collect();
     words.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        queue::Rules,
+        storage::{encode_event, fake_disk::FakeDisk, load_events},
+    };
+    use std::{collections::HashSet, fs, sync::atomic::AtomicBool};
+
+    fn server_on(disk: &FakeDisk) -> Server {
+        let config = Config {
+            addr: String::new(),
+            journal: String::new(),
+            rules: Rules::default(),
+            max_line: MIN_LINE,
+            max_clients: 1,
+            idle: Duration::from_secs(1),
+            token: None,
+            verbose: false,
+        };
+        Server::new(config, Queue::on_disk(disk))
+    }
+
+    fn say(server: &Server, line: &str) -> String {
+        let mut session = Session {
+            trusted: true,
+            over: false,
+        };
+        server.answer(line, "test", &mut session)
+    }
+
+    // kill -9 can't check it: OS cache survives it, so a forgotten sync is not seen
+    #[test]
+    fn power_cut_at_any_moment_loses_nothing_with_ok() {
+        let disk = FakeDisk::default();
+        disk.0.lock().unwrap().sync_time = Duration::from_millis(2);
+        let server = server_on(&disk);
+        // lines of the journal that some client has a reply about
+        let promised = Mutex::new(Vec::new());
+        let over = AtomicBool::new(false);
+
+        let dir = std::env::temp_dir().join(format!("spindle-{}-power", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("queue.log").to_string_lossy().into_owned();
+        let mut seed: u64 = 88172645463325252;
+        let mut coin = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed.is_multiple_of(2)
+        };
+
+        thread::scope(|s| {
+            for name in 0..8 {
+                let (server, promised, over) = (&server, &promised, &over);
+                s.spawn(move || {
+                    let promise = |line: String| promised.lock().unwrap().push(line);
+                    for n in 0.. {
+                        if over.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let reply = say(server, &format!("ADD job-{name}-{n}"));
+                        let id = reply.strip_prefix("OK ").unwrap();
+                        promise(format!("ADD {id} job-{name}-{n}"));
+
+                        // every client adds before it takes, so there is always a job
+                        let reply = say(server, "TAKE");
+                        let words: Vec<&str> = reply.split(' ').collect();
+                        promise(format!("TAKE {}", words[1]));
+
+                        let reply = say(server, &format!("CONFIRM {} {}", words[1], words[2]));
+                        assert_eq!(reply, "OK");
+                        promise(format!("CONFIRM {}", words[1]));
+                    }
+                });
+            }
+
+            let mut checked = 0;
+            for _ in 0..40 {
+                thread::sleep(Duration::from_millis(3));
+                // promises first: what comes after them can only add lines to the disk
+                let promised = promised.lock().unwrap().clone();
+                fs::write(&path, disk.power_cut(&mut coin)).unwrap();
+
+                let left = load_events(&path).map(|events| {
+                    let lines: HashSet<String> = events.iter().map(encode_event).collect();
+                    promised.iter().find(|line| !lines.contains(*line)).cloned()
+                });
+                let start = Queue::open(&path, Rules::default()).map(|_| ());
+                if !matches!((&left, &start), (Ok(None), Ok(()))) {
+                    over.store(true, Ordering::SeqCst);
+                }
+                assert_eq!(left.unwrap(), None, "client has a reply, disk has nothing");
+                start.expect("server starts by itself");
+                checked = promised.len();
+            }
+            over.store(true, Ordering::SeqCst);
+            assert!(checked > 100, "only {checked} replies");
+        });
+
+        // some cuts were in the middle of a few lines, so the test was not too easy
+        assert!(fs::exists(format!("{path}.damaged")).unwrap());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reply_about_a_change_of_other_client_waits_for_the_disk_too() {
+        let disk = FakeDisk::default();
+        disk.0.lock().unwrap().sync_time = Duration::from_millis(50);
+        let server = server_on(&disk);
+
+        thread::scope(|s| {
+            s.spawn(|| say(&server, "ADD a"));
+            while disk.text().is_empty() {
+                thread::yield_now();
+            }
+            // job is in memory, but a power cut now would erase it
+            assert_eq!(disk.synced_text(), "");
+            assert!(say(&server, "STATS").starts_with("OK waiting=1"));
+            assert_eq!(disk.synced_text(), "ADD 1 a\n");
+        });
+    }
 }

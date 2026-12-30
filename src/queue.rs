@@ -3,13 +3,14 @@ use std::{
     fs::File,
     io, iter,
     ops::Bound,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use crate::{
     logging::log,
     storage::{
-        LogJobEvent, LogJurnal, invalid_data, is_locked_by, load_events, lock_journal,
+        Disk, LogJobEvent, LogJurnal, invalid_data, is_locked_by, load_events, lock_journal,
         restore_journal, rewrite_journal,
     },
 };
@@ -60,6 +61,7 @@ pub struct Queue {
     path: String,
     compact_at: u64,    // size of the journal in bytes
     lock: Option<File>, // held till the queue is dropped
+    last_change: u64,   // number of the last change in the journal, from 0 on every start
 }
 
 #[derive(Debug, PartialEq)]
@@ -91,6 +93,7 @@ impl Queue {
             path: String::new(),
             compact_at: u64::MAX,
             lock: None,
+            last_change: 0,
         }
     }
 
@@ -100,6 +103,13 @@ impl Queue {
             timeout,
             ..Rules::default()
         })
+    }
+
+    #[cfg(test)]
+    pub fn on_disk(disk: &crate::storage::fake_disk::FakeDisk) -> Queue {
+        let mut queue = Queue::new(Rules::default());
+        queue.log_jurnal = Some(LogJurnal::with_disk(Arc::new(disk.clone()), 0));
+        queue
     }
 
     pub fn open(path: &str, rules: Rules) -> io::Result<Queue> {
@@ -196,12 +206,14 @@ impl Queue {
         Ok(())
     }
 
-    // saves events first, then changes memory
+    // Writes events first, then changes memory. Nobody can hear about the change
+    // till the journal is synced, see last_change() and journal_disk()
     fn change(&mut self, events: Vec<LogJobEvent>) -> io::Result<()> {
         self.check_journal()
             .map_err(|e| io::Error::new(e.kind(), format!("journal {}: {e}", self.path)))?;
         if let Some(lj) = &mut self.log_jurnal {
-            lj.write(&events)?;
+            lj.append(&events)?;
+            self.last_change += 1;
         }
         for event in events {
             self.apply(event).map_err(invalid_data)?;
@@ -319,6 +331,22 @@ impl Queue {
         let job_id = self.next_id + 1;
         self.change(vec![LogJobEvent::Add(job_id, payload)])?;
         Ok(job_id)
+    }
+
+    // reply about anything in the queue can go out only when this change is on disk
+    pub fn last_change(&self) -> u64 {
+        self.last_change
+    }
+
+    // sync of this disk saves all changes up to last_change. None = only memory
+    pub fn journal_disk(&self) -> Option<Arc<dyn Disk>> {
+        self.log_jurnal.as_ref().map(LogJurnal::disk)
+    }
+
+    pub fn trim_journal(&mut self) {
+        if let Some(journal) = &mut self.log_jurnal {
+            journal.trim();
+        }
     }
 
     // journal can't be trusted anymore, server must stop and replay it
@@ -452,40 +480,26 @@ fn history(id: u64, job: &Job) -> Vec<LogJobEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{encode_event, fake_disk::FakeDisk};
-
-    fn queue_on(disk: &FakeDisk) -> Queue {
-        let mut q = Queue::new(Rules::default());
-        q.log_jurnal = Some(LogJurnal::with_disk(Box::new(disk.clone()), 0));
-        q
-    }
+    use crate::storage::{
+        encode_event,
+        fake_disk::{FakeDisk, read_lines},
+    };
 
     #[test]
     fn full_disk_changes_nothing_and_queue_works_when_there_is_room() {
         let disk = FakeDisk::default();
-        let mut q = queue_on(&disk);
+        let mut q = Queue::on_disk(&disk);
         q.add("a".to_string()).unwrap();
 
-        disk.0.lock().unwrap().room = Some(4);
+        disk.0.lock().unwrap().line_room = Some(4);
         assert!(q.add("lost".to_string()).is_err());
         assert!(q.take().is_err());
         assert!(!q.is_broken());
 
-        disk.0.lock().unwrap().room = None;
+        disk.0.lock().unwrap().line_room = None;
         assert_eq!(q.add("b".to_string()).unwrap(), 2);
         assert_eq!(q.take().unwrap(), Some((1, 1, "a".to_string())));
         assert_eq!(disk.text(), "ADD 1 a\nADD 2 b\nTAKE 1\n");
-    }
-
-    #[test]
-    fn failed_sync_marks_the_queue_broken() {
-        let disk = FakeDisk::default();
-        let mut q = queue_on(&disk);
-        assert!(!q.is_broken());
-
-        disk.0.lock().unwrap().sync_fails = true;
-        assert!(q.add("a".to_string()).is_err());
-        assert!(q.is_broken());
     }
 
     #[test]
@@ -707,7 +721,7 @@ mod tests {
 
         assert_eq!(q.confirm(id, 1).unwrap(), ConfirmResult::Expired);
 
-        let log = std::fs::read_to_string(&path).unwrap();
+        let log = read_lines(&path);
         assert_eq!(log, "ADD 1 a\nTAKE 1\nREQUEUE 1\n");
         clean(&path);
     }
@@ -746,7 +760,7 @@ mod tests {
         q.take().unwrap();
         q.take().unwrap();
 
-        let log = std::fs::read_to_string(&path).unwrap();
+        let log = read_lines(&path);
         assert_eq!(log, "ADD 1 a\nTAKE 1\nREQUEUE 1\nTAKE 1\n");
         clean(&path);
     }
@@ -762,7 +776,7 @@ mod tests {
             q.take().unwrap();
         }
 
-        let log = std::fs::read_to_string(&path).unwrap();
+        let log = read_lines(&path);
         assert!(log.ends_with("TAKE 1\nDEAD 1\n"), "log was: {log}");
         assert!(!log.contains("REQUEUE 1\nDEAD"));
         clean(&path);
@@ -883,14 +897,11 @@ mod tests {
         std::fs::write(&path, "ADD 1 a\nADD 2 hal").unwrap();
 
         let mut q = Queue::open(&path, Rules::default()).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "ADD 1 a\n");
+        assert_eq!(read_lines(&path), "ADD 1 a\n");
 
         // half written job doesn't take the id
         assert_eq!(q.add("b".to_string()).unwrap(), 2);
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "ADD 1 a\nADD 2 b\n"
-        );
+        assert_eq!(read_lines(&path), "ADD 1 a\nADD 2 b\n");
         clean(&path);
     }
 
@@ -919,10 +930,7 @@ mod tests {
         q.take().unwrap();
 
         let mut q = restart(q, &path);
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "LAST_ID 3\nADD 3 c\nADD 2 b\nTAKE 2\n"
-        );
+        assert_eq!(read_lines(&path), "LAST_ID 3\nADD 3 c\nADD 2 b\nTAKE 2\n");
         assert_eq!(q.take().unwrap(), Some((3, 1, "c".to_string())));
         assert_eq!(q.confirm(2, 1).unwrap(), ConfirmResult::Confirmed);
         assert_eq!(q.add("d".to_string()).unwrap(), 4);
@@ -938,7 +946,7 @@ mod tests {
         q.confirm(1, 1).unwrap();
 
         let mut q = restart(q, &path);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "LAST_ID 1\n");
+        assert_eq!(read_lines(&path), "LAST_ID 1\n");
         assert_eq!(q.add("b".to_string()).unwrap(), 2);
         clean(&path);
     }
@@ -961,12 +969,12 @@ mod tests {
 
         let q = restart(q, &path);
         let compacted = "LAST_ID 5\nADD 4 a\nTAKE 4\nREQUEUE 4\nADD 5 b\nTAKE 5\n";
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), compacted);
+        assert_eq!(read_lines(&path), compacted);
         assert_eq!(q.jobs[&4].tries, 1);
 
         // second start, same state from short journal
         let mut q = restart(q, &path);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), compacted);
+        assert_eq!(read_lines(&path), compacted);
         assert_eq!(q.take().unwrap(), Some((4, 2, "a".to_string())));
         assert_eq!(q.jobs[&4].tries, 2);
         assert_eq!(q.confirm(5, 1).unwrap(), ConfirmResult::Confirmed);
@@ -988,7 +996,7 @@ mod tests {
 
         let mut q = restart(q, &path);
         assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
+            read_lines(&path),
             "LAST_ID 2\nADD 2 a\nTAKE 2\nREQUEUE 2\nTAKE 2\nREQUEUE 2\nTAKE 2\nDEAD 2\n"
         );
         assert_eq!(q.take().unwrap(), None);
@@ -1006,10 +1014,7 @@ mod tests {
         let q = Queue::open(&path, Rules::default()).unwrap();
         drop(q);
 
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "ADD 1 a\nADD 2 b\n"
-        );
+        assert_eq!(read_lines(&path), "ADD 1 a\nADD 2 b\n");
         clean(&path);
     }
 
@@ -1070,19 +1075,19 @@ mod tests {
     }
 
     #[test]
-    fn many_expired_jobs_are_saved_with_one_sync() {
+    fn many_expired_jobs_are_saved_with_one_write() {
         let disk = FakeDisk::default();
-        let mut q = queue_on(&disk);
+        let mut q = Queue::on_disk(&disk);
         for _ in 0..100 {
             q.add("a".to_string()).unwrap();
             q.take().unwrap();
         }
-        disk.0.lock().unwrap().syncs = 0;
+        disk.0.lock().unwrap().writes = 0;
         q.rules.timeout = Duration::ZERO;
 
         assert_eq!(q.confirm(1, 1).unwrap(), ConfirmResult::Expired);
         assert_eq!(q.waiting.len(), 100);
-        assert_eq!(disk.0.lock().unwrap().syncs, 1);
+        assert_eq!(disk.0.lock().unwrap().writes, 1);
     }
 
     #[test]
@@ -1134,7 +1139,7 @@ mod tests {
             }
         }
 
-        let journal = std::fs::read_to_string(&path).unwrap();
+        let journal = read_lines(&path);
         assert!(journal.starts_with("LAST_ID"), "got: {journal}");
         assert_eq!(q.compact_at, MIN_COMPACT_BYTES);
 
@@ -1219,10 +1224,7 @@ mod tests {
 
         std::fs::remove_file(&path).unwrap();
         q.check_journal().unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "LAST_ID 1\nADD 1 a\n"
-        );
+        assert_eq!(read_lines(&path), "LAST_ID 1\nADD 1 a\n");
         clean(&path);
     }
 

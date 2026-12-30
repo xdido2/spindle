@@ -1,32 +1,40 @@
 use std::{
     fs::{self, File, Metadata, OpenOptions, Permissions, TryLockError},
     io::{self, BufWriter, Write},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{FileExt, MetadataExt},
     path::Path,
+    sync::Arc,
 };
 
 use crate::logging::log;
 
-// what journal needs from a file, tests put a broken disk here
-pub trait Disk: Send {
-    fn append(&mut self, bytes: &[u8]) -> io::Result<()>;
-    fn sync(&mut self) -> io::Result<()>;
-    fn cut(&mut self, len: u64) -> io::Result<()>;
+// Place for the next lines is filled with this byte and synced before any line gets there.
+// UTF-8 never has it, so it can't be a part of a job. If a power cut leaves it between lines,
+// this place was not synced, and nobody has OK for it and for everything after it
+const FILL: u8 = 0xFF;
+const FILL_BYTES: u64 = 256 * 1024;
+
+// what journal needs from a file, tests put a broken disk here.
+// No &mut: one client syncs while others append
+pub trait Disk: Send + Sync {
+    fn write_at(&self, bytes: &[u8], place: u64) -> io::Result<()>;
+    fn sync(&self) -> io::Result<()>;
+    fn cut(&self, len: u64) -> io::Result<()>;
     // length of the file at path, None = it is not this file anymore
     fn len_at(&self, path: &str) -> io::Result<Option<u64>>;
     fn permissions(&self) -> io::Result<Permissions>;
 }
 
 impl Disk for File {
-    fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.write_all(bytes)
+    fn write_at(&self, bytes: &[u8], place: u64) -> io::Result<()> {
+        self.write_all_at(bytes, place)
     }
 
-    fn sync(&mut self) -> io::Result<()> {
+    fn sync(&self) -> io::Result<()> {
         self.sync_data()
     }
 
-    fn cut(&mut self, len: u64) -> io::Result<()> {
+    fn cut(&self, len: u64) -> io::Result<()> {
         self.set_len(len)
     }
 
@@ -52,59 +60,100 @@ fn find_at(file: &File, path: &str) -> io::Result<Option<Metadata>> {
 }
 
 pub struct LogJurnal {
-    file: Box<dyn Disk>,
-    len: u64, // bytes of whole lines, a failed write is cut back to here
+    file: Arc<dyn Disk>,
+    len: u64,  // bytes of whole lines, a failed write is cut back to here
+    room: u64, // length of the file: lines, then FILL
     broken: bool,
 }
 
 impl LogJurnal {
     pub fn open(path: &str) -> io::Result<LogJurnal> {
         let is_new = !Path::new(path).exists();
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)?;
         if is_new {
             sync_dir(path)?;
         }
 
+        // last lines of a killed server can be only in the OS cache, but clients will see these jobs
+        file.sync_data()?;
+
         let len = file.metadata()?.len();
-        Ok(LogJurnal::with_disk(Box::new(file), len))
+        Ok(LogJurnal::with_disk(Arc::new(file), len))
     }
 
-    pub fn with_disk(file: Box<dyn Disk>, len: u64) -> LogJurnal {
+    pub fn with_disk(file: Arc<dyn Disk>, len: u64) -> LogJurnal {
         LogJurnal {
             file,
             len,
+            room: len,
             broken: false,
         }
     }
 
-    // all events go in one write and one sync, or none of them
-    pub fn write(&mut self, events: &[LogJobEvent]) -> io::Result<()> {
+    // all events go in one write, or none of them.
+    // After it they are only in the OS cache, a power cut can erase them till disk().sync()
+    pub fn append(&mut self, events: &[LogJobEvent]) -> io::Result<()> {
         if self.broken {
             return Err(io::Error::other("journal is broken"));
         }
 
         // line + '\n' in one write, crash can cut only the last line
         let text = encode_lines(events);
-        if let Err(e) = self.file.append(text.as_bytes()) {
+        let end = self.len + text.len() as u64;
+        if end > self.room {
+            self.make_room(end + FILL_BYTES)?;
+        }
+        if let Err(e) = self.file.write_at(text.as_bytes(), self.len) {
             // half of a line can be in the file, next line must not glue to it
-            if self.file.cut(self.len).is_err() {
-                self.broken = true;
-            }
+            self.cut(self.len);
             return Err(e);
         }
 
-        // wait till text is really on disk, not in OS cache (power cut safe)
-        if let Err(e) = self.file.sync() {
-            // nobody knows now if it is on disk or not
-            self.broken = true;
-            return Err(e);
-        }
-
-        self.len += text.len() as u64;
+        self.len = end;
         Ok(())
     }
 
-    // bytes on disk
+    // Disk syncs a line much faster if the file doesn't grow with it.
+    // Err = no room, lines are the same as before
+    fn make_room(&mut self, room: u64) -> io::Result<()> {
+        let fill = vec![FILL; (room - self.room) as usize];
+        if let Err(e) = self.file.write_at(&fill, self.room) {
+            self.cut(self.room);
+            return Err(e);
+        }
+        if let Err(e) = self.file.sync() {
+            // it was about lines of other clients too, and the next sync can say Ok
+            self.broken = true;
+            return Err(e);
+        }
+        self.room = room;
+        Ok(())
+    }
+
+    // free place is given back, so the file is a clean text while nobody works
+    pub fn trim(&mut self) {
+        if self.room > self.len {
+            self.cut(self.len);
+        }
+    }
+
+    fn cut(&mut self, len: u64) {
+        match self.file.cut(len) {
+            Ok(()) => self.room = len,
+            Err(_) => self.broken = true,
+        }
+    }
+
+    // to sync without holding the journal, so others can append at this time
+    pub fn disk(&self) -> Arc<dyn Disk> {
+        Arc::clone(&self.file)
+    }
+
+    // bytes of lines, without the free place
     pub fn size(&self) -> u64 {
         self.len
     }
@@ -112,7 +161,7 @@ impl LogJurnal {
     // false = somebody deleted, replaced, cut or edited the file.
     // Edit that keeps the length is not seen
     pub fn is_whole(&self, path: &str) -> io::Result<bool> {
-        Ok(self.file.len_at(path)? == Some(self.len))
+        Ok(self.file.len_at(path)? == Some(self.room))
     }
 
     pub fn permissions(&self) -> io::Result<Permissions> {
@@ -149,6 +198,15 @@ fn lock_path(path: &str) -> String {
     format!("{path}.lock")
 }
 
+// length of the lines that were written to the end
+fn whole_lines(bytes: &[u8]) -> usize {
+    let filled = bytes.iter().position(|&b| b == FILL);
+    bytes[..filled.unwrap_or(bytes.len())]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |last_newline| last_newline + 1)
+}
+
 // reads all events from journal, oldest first
 pub fn load_events(path: &str) -> io::Result<Vec<LogJobEvent>> {
     let bytes = match fs::read(path) {
@@ -157,11 +215,18 @@ pub fn load_events(path: &str) -> io::Result<Vec<LogJobEvent>> {
         Err(e) => return Err(e),
     };
 
-    let complete_len = bytes
-        .iter()
-        .rposition(|&b| b == b'\n')
-        .map_or(0, |last_newline| last_newline + 1);
-
+    let complete_len = whole_lines(&bytes);
+    let rest = &bytes[complete_len..];
+    if rest.contains(&FILL) && rest.contains(&b'\n') {
+        // nobody has OK for these lines, but a person can want to look at them
+        let kept = free_name(path);
+        match fs::copy(path, &kept) {
+            Ok(_) => log(&format!(
+                "last write was cut by a crash, full file is in {kept}"
+            )),
+            Err(e) => log(&format!("last write was cut by a crash: {e}")),
+        }
+    }
     if complete_len < bytes.len() {
         OpenOptions::new()
             .write(true)
@@ -245,18 +310,21 @@ fn set_aside(path: &str) -> io::Result<Option<String>> {
         Ok(_) => {}
     }
 
+    let name = free_name(path);
+    fs::hard_link(path, &name)?;
+    Ok(Some(name))
+}
+
+// name for a file that a person can want to look at.
+// Nobody takes it in between: the journal is locked by this server
+fn free_name(path: &str) -> String {
     let mut name = format!("{path}.damaged");
     let mut number = 1;
-    loop {
-        match fs::hard_link(path, &name) {
-            Ok(()) => return Ok(Some(name)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                number += 1;
-                name = format!("{path}.damaged.{number}");
-            }
-            Err(e) => return Err(e),
-        }
+    while fs::symlink_metadata(&name).is_ok() {
+        number += 1;
+        name = format!("{path}.damaged.{number}");
     }
+    name
 }
 
 // writes events to the tmp file and pushes it to disk
@@ -272,7 +340,7 @@ fn write_new_journal(
     }
     let file = OpenOptions::new()
         .create_new(true)
-        .append(true)
+        .write(true)
         .open(tmp_path)?;
     file.set_permissions(permissions)?;
 
@@ -285,7 +353,7 @@ fn write_new_journal(
 
     file.sync_all()?;
     let len = file.metadata()?.len();
-    Ok(LogJurnal::with_disk(Box::new(file), len))
+    Ok(LogJurnal::with_disk(Arc::new(file), len))
 }
 
 // makes a new or renamed file name survive a power cut
@@ -374,15 +442,23 @@ fn parse_id(arg: &str) -> Result<u64, String> {
 #[cfg(test)]
 pub mod fake_disk {
     use super::*;
-    use std::sync::{Arc, Mutex};
+    use std::{sync::Mutex, thread, time::Duration};
+
+    // what a power cut can save or lose on its own, small to get more cuts inside lines
+    const SECTOR: usize = 32;
 
     #[derive(Default)]
     pub struct State {
         pub bytes: Vec<u8>,
-        pub room: Option<usize>, // free bytes left, None = endless
+        pub room: Option<usize>, // the file can grow by this, None = endless
+        pub line_room: Option<usize>, // same for a write inside the file, some disks need it too
         pub sync_fails: bool,
         pub cut_fails: bool,
-        pub syncs: usize,
+        pub writes: usize,
+        pub sync_time: Duration, // disk is slow, others can write meanwhile
+        synced: Vec<u8>,         // file as it was when the last sync began
+        syncs_began: usize,
+        synced_by: usize,
     }
 
     #[derive(Clone, Default)]
@@ -390,34 +466,84 @@ pub mod fake_disk {
 
     impl FakeDisk {
         pub fn text(&self) -> String {
-            String::from_utf8(self.0.lock().unwrap().bytes.clone()).unwrap()
+            lines_of(&self.0.lock().unwrap().bytes)
+        }
+
+        pub fn synced_text(&self) -> String {
+            lines_of(&self.0.lock().unwrap().synced)
+        }
+
+        // The file after a power cut now: every sector that was not synced
+        // is new or old, in any order
+        pub fn power_cut(&self, mut coin: impl FnMut() -> bool) -> Vec<u8> {
+            let disk = self.0.lock().unwrap();
+            let (new, old) = (&disk.bytes, &disk.synced);
+            let len = if coin() { new.len() } else { old.len() };
+            let mut left = vec![0; len];
+            for (n, sector) in left.chunks_mut(SECTOR).enumerate() {
+                let from = if coin() { new } else { old };
+                let from = from.get(n * SECTOR..).unwrap_or_default();
+                let size = sector.len().min(from.len());
+                sector[..size].copy_from_slice(&from[..size]);
+            }
+            left
         }
     }
 
+    // lines of a real journal, without the free place after them
+    pub fn read_lines(path: &str) -> String {
+        lines_of(&fs::read(path).unwrap())
+    }
+
+    fn lines_of(bytes: &[u8]) -> String {
+        let lines = bytes.split(|&b| b == FILL).next().unwrap();
+        String::from_utf8(lines.to_vec()).unwrap()
+    }
+
     impl Disk for FakeDisk {
-        fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+        fn write_at(&self, bytes: &[u8], place: u64) -> io::Result<()> {
             let mut disk = self.0.lock().unwrap();
-            let fits = disk.room.unwrap_or(bytes.len()).min(bytes.len());
-            disk.bytes.extend_from_slice(&bytes[..fits]);
-            if let Some(room) = &mut disk.room {
-                *room -= fits;
-            }
+            disk.writes += 1;
+            let place = place as usize;
+            let growth = (place + bytes.len()).saturating_sub(disk.bytes.len());
+            let room = if growth > 0 {
+                disk.room
+            } else {
+                disk.line_room
+            };
+            let fits = bytes.len().min(room.unwrap_or(bytes.len()));
+
+            let end = disk.bytes.len().max(place + fits);
+            disk.bytes.resize(end, 0);
+            disk.bytes[place..place + fits].copy_from_slice(&bytes[..fits]);
             if fits < bytes.len() {
                 return Err(io::ErrorKind::StorageFull.into());
             }
             Ok(())
         }
 
-        fn sync(&mut self) -> io::Result<()> {
+        // saves only what was written before it began
+        fn sync(&self) -> io::Result<()> {
+            let (written, number, time) = {
+                let mut disk = self.0.lock().unwrap();
+                disk.syncs_began += 1;
+                (disk.bytes.clone(), disk.syncs_began, disk.sync_time)
+            };
+            thread::sleep(time);
+
             let mut disk = self.0.lock().unwrap();
-            disk.syncs += 1;
             if disk.sync_fails {
                 return Err(io::Error::other("sync failed"));
+            }
+            // two syncs can work at once, later one knows more
+            if number > disk.synced_by {
+                disk.synced = written;
+                disk.synced_by = number;
             }
             Ok(())
         }
 
-        fn cut(&mut self, len: u64) -> io::Result<()> {
+        fn cut(&self, len: u64) -> io::Result<()> {
             let mut disk = self.0.lock().unwrap();
             if disk.cut_fails {
                 return Err(io::Error::other("cut failed"));
@@ -438,57 +564,127 @@ pub mod fake_disk {
 
 #[cfg(test)]
 mod tests {
-    use super::fake_disk::FakeDisk;
+    use super::fake_disk::{FakeDisk, read_lines};
     use super::*;
+
+    fn add(id: u64, payload: &str) -> [LogJobEvent; 1] {
+        [LogJobEvent::Add(id, payload.to_string())]
+    }
 
     #[test]
     fn half_written_line_is_cut_back_and_the_next_one_is_clean() {
         let disk = FakeDisk::default();
-        let mut journal = LogJurnal::with_disk(Box::new(disk.clone()), 0);
-        journal
-            .write(&[LogJobEvent::Add(1, "a".to_string())])
-            .unwrap();
+        let mut journal = LogJurnal::with_disk(Arc::new(disk.clone()), 0);
+        journal.append(&add(1, "a")).unwrap();
 
-        disk.0.lock().unwrap().room = Some(5);
-        let big = [LogJobEvent::Add(2, "bbbbbbbb".to_string())];
+        disk.0.lock().unwrap().line_room = Some(5);
         assert_eq!(
-            journal.write(&big).unwrap_err().kind(),
+            journal.append(&add(2, "bbbbbbbb")).unwrap_err().kind(),
             io::ErrorKind::StorageFull
         );
         assert!(!journal.is_broken());
-        assert_eq!(disk.text(), "ADD 1 a\n");
+        assert_eq!(disk.0.lock().unwrap().bytes, b"ADD 1 a\n");
+
+        disk.0.lock().unwrap().line_room = None;
+        journal.append(&add(2, "c")).unwrap();
+        assert_eq!(disk.text(), "ADD 1 a\nADD 2 c\n");
+    }
+
+    #[test]
+    fn full_disk_gives_no_room_and_changes_nothing() {
+        let disk = FakeDisk::default();
+        let mut journal = LogJurnal::with_disk(Arc::new(disk.clone()), 0);
+        disk.0.lock().unwrap().room = Some(100);
+
+        assert!(journal.append(&add(1, "a")).is_err());
+        assert!(!journal.is_broken());
+        assert_eq!(disk.0.lock().unwrap().bytes, b"");
 
         disk.0.lock().unwrap().room = None;
-        journal
-            .write(&[LogJobEvent::Add(2, "c".to_string())])
-            .unwrap();
-        assert_eq!(disk.text(), "ADD 1 a\nADD 2 c\n");
+        journal.append(&add(1, "a")).unwrap();
+        assert_eq!(disk.text(), "ADD 1 a\n");
     }
 
     #[test]
     fn failed_cut_breaks_the_journal() {
         let disk = FakeDisk::default();
-        let mut journal = LogJurnal::with_disk(Box::new(disk.clone()), 0);
-        disk.0.lock().unwrap().room = Some(3);
+        let mut journal = LogJurnal::with_disk(Arc::new(disk.clone()), 0);
+        journal.append(&add(1, "a")).unwrap();
+        disk.0.lock().unwrap().line_room = Some(3);
         disk.0.lock().unwrap().cut_fails = true;
 
-        assert!(journal.write(&[LogJobEvent::Take(1)]).is_err());
+        assert!(journal.append(&[LogJobEvent::Take(1)]).is_err());
         assert!(journal.is_broken());
 
         // disk is fine again, but nothing can be glued to the torn line
-        disk.0.lock().unwrap().room = None;
-        assert!(journal.write(&[LogJobEvent::Take(1)]).is_err());
-        assert_eq!(disk.text(), "TAK");
+        disk.0.lock().unwrap().line_room = None;
+        assert!(journal.append(&[LogJobEvent::Take(1)]).is_err());
+        assert_eq!(disk.text(), "ADD 1 a\nTAK");
+    }
+
+    // it could be about lines of other clients who still wait
+    #[test]
+    fn failed_sync_of_the_free_place_breaks_the_journal() {
+        let disk = FakeDisk::default();
+        let mut journal = LogJurnal::with_disk(Arc::new(disk.clone()), 0);
+        disk.0.lock().unwrap().sync_fails = true;
+
+        assert!(journal.append(&add(1, "a")).is_err());
+        assert!(journal.is_broken());
     }
 
     #[test]
-    fn failed_sync_breaks_the_journal() {
+    fn lines_go_only_to_a_place_that_is_synced() {
         let disk = FakeDisk::default();
-        let mut journal = LogJurnal::with_disk(Box::new(disk.clone()), 0);
-        disk.0.lock().unwrap().sync_fails = true;
+        let mut journal = LogJurnal::with_disk(Arc::new(disk.clone()), 0);
+        // the second job is bigger than the free place, the third fits after it
+        for (id, size) in [(1, 1), (2, 2 * FILL_BYTES as usize), (3, 1)] {
+            let from = journal.size() as usize;
+            journal.append(&add(id, &"x".repeat(size))).unwrap();
+            let after_cut = disk.power_cut(|| false);
+            let place = &after_cut[from..journal.size() as usize];
+            assert!(place.iter().all(|&b| b == FILL), "job {id}");
+        }
 
-        assert!(journal.write(&[LogJobEvent::Take(1)]).is_err());
-        assert!(journal.is_broken());
+        journal.trim();
+        assert_eq!(disk.0.lock().unwrap().bytes.len() as u64, journal.size());
+        journal.append(&add(4, "after a trim")).unwrap();
+        assert!(disk.text().ends_with("ADD 3 x\nADD 4 after a trim\n"));
+    }
+
+    #[test]
+    fn everything_after_a_place_that_was_not_synced_is_dropped() {
+        for (bytes, whole) in [
+            (&b""[..], ""),
+            (b"TAKE 1\n", "TAKE 1\n"),
+            (b"TAKE 1\nTAK", "TAKE 1\n"),
+            (b"TAKE 1\n\xFF\xFF", "TAKE 1\n"),
+            (b"TAKE 1\nTAK\xFF\xFF", "TAKE 1\n"),
+            (b"TAKE 1\nTAK\xFF\xFF 3\nTAKE 4\n\xFF", "TAKE 1\n"),
+            (b"\xFF\xFF\xFF 1\n", ""),
+            // free place that was not synced itself
+            (b"TAKE 1\n\0\0\0", "TAKE 1\n"),
+        ] {
+            assert_eq!(&bytes[..whole_lines(bytes)], whole.as_bytes());
+        }
+    }
+
+    #[test]
+    fn dropped_lines_are_kept_in_other_file() {
+        let dir = temp_dir("dropped");
+        let path = format!("{dir}/queue.log");
+        let bytes = b"ADD 1 a\nADD 2 \xFF\xFF\nADD 3 c\n\xFF\xFF";
+        fs::write(&path, bytes).unwrap();
+
+        assert_eq!(load_events(&path).unwrap().len(), 1);
+        assert_eq!(fs::read(&path).unwrap(), b"ADD 1 a\n");
+        assert_eq!(fs::read(format!("{path}.damaged")).unwrap(), bytes);
+
+        // usual kill: only free place at the end, nothing to look at
+        fs::write(&path, b"ADD 1 a\n\xFF\xFF").unwrap();
+        assert_eq!(load_events(&path).unwrap().len(), 1);
+        assert!(!Path::new(&format!("{path}.damaged.2")).exists());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -562,14 +758,14 @@ mod tests {
         let permissions = fs::metadata(&path).unwrap().permissions();
         let events = [LogJobEvent::LastId(1)].into_iter();
         let mut journal = rewrite_journal(&path, permissions, events).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "LAST_ID 1\n");
+        assert_eq!(read_lines(&path), "LAST_ID 1\n");
         assert_eq!(journal.size(), 10);
 
         // returned journal writes to the new file
         journal
-            .write(&[LogJobEvent::Add(2, "b".to_string())])
+            .append(&[LogJobEvent::Add(2, "b".to_string())])
             .unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "LAST_ID 1\nADD 2 b\n");
+        assert_eq!(read_lines(&path), "LAST_ID 1\nADD 2 b\n");
         assert!(!Path::new(&format!("{path}.tmp")).exists());
         let _ = fs::remove_file(&path);
     }
@@ -601,7 +797,7 @@ mod tests {
             let _ = fs::remove_file(&path);
             let mut journal = LogJurnal::open(&path).unwrap();
             journal
-                .write(&[LogJobEvent::Add(1, "a".to_string())])
+                .append(&[LogJobEvent::Add(1, "a".to_string())])
                 .unwrap();
             assert!(journal.is_whole(&path).unwrap(), "damage {n}");
 
