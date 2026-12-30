@@ -30,6 +30,29 @@ jobs:
       - run: rustup toolchain install 1.89 --profile minimal
       - run: cargo +1.89 check --locked
 
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        python: ["3.11", "3.14"]
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+    defaults:
+      run:
+        working-directory: sdk/python
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install $RUST --profile minimal
+      - run: rustup default $RUST
+      - run: cargo build --locked
+      - run: pipx install uv
+      - run: uv sync --locked
+      - run: uv run ruff check
+      - run: uv run ruff format --check
+      - run: uv run mypy
+      - run: uv run pytest -n 4
+
   docker:
     runs-on: ubuntu-latest
     timeout-minutes: 15

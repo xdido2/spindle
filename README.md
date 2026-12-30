@@ -90,53 +90,24 @@ happens, or send `PING` from time to time.
 
 **There is no waiting `TAKE`.** On `EMPTY` sleep a little and ask again.
 
-A worker in Python:
+## Python
+
+The [Python SDK](sdk/python/README.md) does all of this for you: it connects
+again, sends again, runs jobs in threads or asyncio and stops without losing
+them.
 
 ```python
-import json
-import socket
-import time
+from spindle import Spindle
+
+queue = Spindle()  # SPINDLE_ADDR and SPINDLE_TOKEN
 
 
-class Spindle:
-    def __init__(self, host="127.0.0.1", port=8084, token=None):
-        self.socket = socket.create_connection((host, port), timeout=15)
-        self.replies = self.socket.makefile("r", encoding="utf-8", newline="\n")
-        if token:
-            self.ask(f"AUTH {token}")
-
-    def ask(self, command):
-        self.socket.sendall(f"{command}\n".encode())
-        reply = self.replies.readline()
-        if not reply.endswith("\n"):
-            raise ConnectionError("no reply, the command may be done or not")
-        if reply.startswith("Err"):
-            raise RuntimeError(reply.strip())
-        return reply.rstrip("\n")
-
-    def add(self, job):
-        return int(self.ask("ADD " + json.dumps(job)).split()[1])
-
-    def take(self):
-        reply = self.ask("TAKE")
-        if reply == "EMPTY":
-            return None
-        _, job_id, try_no, text = reply.split(" ", 3)
-        return job_id, try_no, json.loads(text)
-
-    def confirm(self, job_id, try_no):
-        return self.ask(f"CONFIRM {job_id} {try_no}")
+@queue.job
+def send_email(to, text): ...
 
 
-def work(queue, do_job):
-    while True:
-        taken = queue.take()
-        if taken is None:
-            time.sleep(1)
-            continue
-        job_id, try_no, job = taken
-        do_job(job)  # if it raises, the job comes back after the timeout
-        queue.confirm(job_id, try_no)
+send_email.add(to="a@example.com", text="hi")  # in the web part
+queue.work(threads=8)  # in the worker
 ```
 
 ## Settings

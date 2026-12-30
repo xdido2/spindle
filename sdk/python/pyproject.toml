@@ -6,6 +6,7 @@ build-backend = "hatchling.build"
 name = "spindle-queue"
 version = "0.1.0"
 description = "Python client for the spindle job queue"
+readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
 
