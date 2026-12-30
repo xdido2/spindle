@@ -1,13 +1,17 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
-    io,
+    io, iter,
     time::{Duration, Instant},
 };
 
-use crate::storage::{
-    LogJobEvent, LogJurnal, invalid_data, load_events, lock_journal, rewrite_journal,
+use crate::{
+    logging::log,
+    storage::{LogJobEvent, LogJurnal, invalid_data, load_events, lock_journal, rewrite_journal},
 };
+
+// smaller journal is never rewritten while server works
+const MIN_COMPACT_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Rules {
@@ -49,7 +53,9 @@ pub struct Queue {
     next_id: u64, // broker gives id
     rules: Rules,
     log_jurnal: Option<LogJurnal>, // None in tests, only memory
-    _lock: Option<File>,           // held till the queue is dropped
+    path: String,
+    compact_at: u64,     // size of the journal in bytes
+    _lock: Option<File>, // held till the queue is dropped
 }
 
 #[derive(Debug, PartialEq)]
@@ -71,6 +77,8 @@ impl Queue {
             next_id: 0,
             rules,
             log_jurnal: None,
+            path: String::new(),
+            compact_at: u64::MAX,
             _lock: None,
         }
     }
@@ -97,42 +105,49 @@ impl Queue {
                 .map_err(|msg| invalid_data(format!("{path} line {}: {msg}", index + 1)))?;
         }
 
-        // old history not needed, if state is shorter than journal, rewrite it
-        let snapshot = queue.snapshot();
-        if snapshot.len() < journal_len {
-            rewrite_journal(path, &snapshot)?;
-        }
-
-        queue.log_jurnal = Some(LogJurnal::open(path)?);
+        queue.path = path.to_string();
         queue._lock = Some(lock);
+
+        // old history not needed, if state is shorter than journal, rewrite it
+        if queue.snapshot().count() < journal_len {
+            queue.compact();
+        }
+        if queue.log_jurnal.is_none() {
+            queue.use_journal(LogJurnal::open(path)?);
+        }
+        if queue.is_broken() {
+            return Err(io::Error::other("cannot save the new journal"));
+        }
         Ok(queue)
     }
 
     // shortest events list that gives same state
-    fn snapshot(&self) -> Vec<LogJobEvent> {
-        // ids keep growing even if last jobs are confirmed
-        let mut events = vec![LogJobEvent::LastId(self.next_id)];
+    fn snapshot(&self) -> impl Iterator<Item = LogJobEvent> {
+        // waiting jobs in queue order, then taken ones, first taken is first again
+        let waiting = self.waiting.values();
+        let taken = self.taken.iter().map(|(_, id)| id);
+        let ids = waiting.chain(taken).chain(&self.dead);
 
-        // waiting jobs in queue order, used try ends with REQUEUE
-        for id in self.waiting.values() {
-            let job = &self.jobs[id];
-            push_tries(&mut events, *id, job);
-            if job.tries > 0 {
-                events.push(LogJobEvent::Requeue(*id));
+        // ids keep growing even if last jobs are confirmed
+        iter::once(LogJobEvent::LastId(self.next_id))
+            .chain(ids.flat_map(|id| history(*id, &self.jobs[id])))
+    }
+
+    // if it fails, old journal goes on
+    fn compact(&mut self) {
+        match rewrite_journal(&self.path, self.snapshot()) {
+            Ok(journal) => self.use_journal(journal),
+            Err(e) => {
+                log(&format!("journal {} is not compacted: {e}", self.path));
+                self.compact_at = self.compact_at.saturating_add(MIN_COMPACT_BYTES);
             }
         }
+    }
 
-        // taken jobs, last TAKE keeps them in progress
-        for (_, id) in &self.taken {
-            push_tries(&mut events, *id, &self.jobs[id]);
-        }
-
-        for id in &self.dead {
-            push_tries(&mut events, *id, &self.jobs[id]);
-            events.push(LogJobEvent::Dead(*id));
-        }
-
-        events
+    fn use_journal(&mut self, journal: LogJurnal) {
+        // twice bigger = at least half of it is new, so rewrites stay rare
+        self.compact_at = (journal.size() * 2).max(MIN_COMPACT_BYTES);
+        self.log_jurnal = Some(journal);
     }
 
     // saves events first, then changes memory
@@ -142,6 +157,11 @@ impl Queue {
         }
         for event in events {
             self.apply(event).map_err(invalid_data)?;
+        }
+
+        let size = self.log_jurnal.as_ref().map_or(0, LogJurnal::size);
+        if size >= self.compact_at {
+            self.compact();
         }
         Ok(())
     }
@@ -295,20 +315,28 @@ impl Queue {
 }
 
 // ADD + TAKE for each try, REQUEUE between, so replay gives same tries
-fn push_tries(events: &mut Vec<LogJobEvent>, id: u64, job: &Job) {
-    events.push(LogJobEvent::Add(id, job.payload.clone()));
+fn history(id: u64, job: &Job) -> Vec<LogJobEvent> {
+    let mut events = vec![LogJobEvent::Add(id, job.payload.clone())];
     for i in 0..job.tries {
         if i > 0 {
             events.push(LogJobEvent::Requeue(id));
         }
         events.push(LogJobEvent::Take(id));
     }
+
+    match job.state {
+        State::Waiting(_) if job.tries > 0 => events.push(LogJobEvent::Requeue(id)),
+        State::Dead => events.push(LogJobEvent::Dead(id)),
+        // last TAKE keeps a taken job in progress
+        State::Waiting(_) | State::Taken(_) => {}
+    }
+    events
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::fake_disk::FakeDisk;
+    use crate::storage::{encode_event, fake_disk::FakeDisk};
 
     fn queue_on(disk: &FakeDisk) -> Queue {
         let mut q = Queue::new(Rules::default());
@@ -968,5 +996,94 @@ mod tests {
         assert!(q.add("c".to_string()).is_err());
         q.confirm(1, 1).unwrap();
         assert_eq!(q.add("c".to_string()).unwrap(), 3);
+    }
+
+    fn state(q: &Queue) -> Vec<String> {
+        q.snapshot().map(|event| encode_event(&event)).collect()
+    }
+
+    #[test]
+    fn journal_is_compacted_while_the_queue_works() {
+        let path = temp_log("compact-live");
+        let mut q = Queue::open(&path, Rules::default()).unwrap();
+        q.add("stays".to_string()).unwrap();
+        q.compact_at = 500;
+        for _ in 0..50 {
+            let id = q.add("done".to_string()).unwrap();
+            // 1 is taken first, so take gives other jobs after it
+            while let Some((taken, try_no, _)) = q.take().unwrap() {
+                if taken == id {
+                    q.confirm(id, try_no).unwrap();
+                }
+            }
+        }
+
+        let journal = std::fs::read_to_string(&path).unwrap();
+        assert!(journal.starts_with("LAST_ID"), "got: {journal}");
+        assert_eq!(q.compact_at, MIN_COMPACT_BYTES);
+
+        // events after the rewrite go to the new file
+        let last = q.add("last".to_string()).unwrap();
+        let before = state(&q);
+        let mut q = restart(q, &path);
+        assert_eq!(state(&q), before);
+        assert_eq!(q.take().unwrap(), Some((last, 1, "last".to_string())));
+        clean(&path);
+    }
+
+    #[test]
+    fn failed_compaction_leaves_the_old_journal_working() {
+        let path = temp_log("compact-fails");
+        let mut q = Queue::open(&path, Rules::default()).unwrap();
+        // folder with this name can't be replaced by a file
+        std::fs::create_dir(format!("{path}.tmp")).unwrap();
+        q.compact_at = 1;
+
+        q.add("a".to_string()).unwrap();
+        q.add("b".to_string()).unwrap();
+        assert!(!q.is_broken());
+        assert!(q.compact_at > MIN_COMPACT_BYTES);
+
+        let before = state(&q);
+        let q = restart(q, &path);
+        assert_eq!(state(&q), before);
+        clean(&path);
+    }
+
+    #[test]
+    fn restart_gives_the_same_state_after_any_commands() {
+        let path = temp_log("random");
+        let mut q = Queue::open(&path, Rules::default()).unwrap();
+        let mut seed: u64 = 42;
+        let mut random = |max: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % max
+        };
+
+        for step in 0..800 {
+            // sometimes everything taken expires
+            q.rules.timeout = Duration::from_secs(if random(10) == 0 { 0 } else { 3600 });
+            match random(3) {
+                0 => drop(q.add(format!("job {step}")).unwrap()),
+                1 => drop(q.take().unwrap()),
+                _ => {
+                    let id = random(q.next_id + 1);
+                    let tries = q.jobs.get(&id).map_or(1, |job| job.tries);
+                    q.confirm(id, tries).unwrap();
+                }
+            }
+            if random(50) == 0 {
+                q.compact_at = 0;
+            }
+            if random(100) == 0 {
+                let before = state(&q);
+                q = restart(q, &path);
+                assert_eq!(state(&q), before, "step {step}");
+            }
+        }
+        assert!(!q.dead.is_empty() && !q.waiting.is_empty());
+        clean(&path);
     }
 }

@@ -107,7 +107,10 @@ impl Server {
 
         // no reply here: change can be on disk or not, restart reads the truth
         if queue.is_broken() {
-            stop(&format!("journal is broken, {result:?}"));
+            stop(&format!(
+                "journal is broken: {}",
+                result.err().unwrap_or_default()
+            ));
         }
         result
     }

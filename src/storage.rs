@@ -1,9 +1,10 @@
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
-    io,
-    io::Write,
+    io::{self, BufWriter, Write},
     path::Path,
 };
+
+use crate::logging::log;
 
 // what journal needs from a file, tests put a broken disk here
 pub trait Disk: Send {
@@ -79,6 +80,11 @@ impl LogJurnal {
         Ok(())
     }
 
+    // bytes on disk
+    pub fn size(&self) -> u64 {
+        self.len
+    }
+
     // true = file and memory can differ, only a restart (replay) fixes it
     pub fn is_broken(&self) -> bool {
         self.broken
@@ -133,21 +139,65 @@ pub fn load_events(path: &str) -> io::Result<Vec<LogJobEvent>> {
     Ok(events)
 }
 
-// swaps journal with new events in one step, after crash u have old file or new, never half
-pub fn rewrite_journal(path: &str, events: &[LogJobEvent]) -> io::Result<()> {
-    let text = encode_lines(events);
-
-    // write new journal to tmp file and push it to disk
+// swaps journal with new events in one step, after crash u have old file or new, never half.
+// Err = old journal is still in place and can be used
+pub fn rewrite_journal(
+    path: &str,
+    events: impl Iterator<Item = LogJobEvent>,
+) -> io::Result<LogJurnal> {
     let tmp_path = format!("{path}.tmp");
-    let mut tmp = File::create(&tmp_path)?;
-    tmp.write_all(text.as_bytes())?;
-    tmp.sync_all()?;
 
-    // rename is atomic, name points to old or new file
-    fs::rename(&tmp_path, path)?;
+    let written = write_new_journal(path, &tmp_path, events).and_then(|journal| {
+        // rename is atomic, name points to old or new file.
+        // Nothing can return Err after it: old file has no name anymore
+        fs::rename(&tmp_path, path)?;
+        Ok(journal)
+    });
+    let mut journal = match written {
+        Ok(journal) => journal,
+        Err(e) => {
+            // disk can be full, give the space back
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    };
 
     // rename changes folder, so sync folder too
-    sync_dir(path)
+    if let Err(e) = sync_dir(path) {
+        // after a power cut the name can point to the old file again
+        log(&format!("cannot sync the folder of {path}: {e}"));
+        journal.broken = true;
+    }
+    Ok(journal)
+}
+
+// writes events to the tmp file and pushes it to disk
+fn write_new_journal(
+    path: &str,
+    tmp_path: &str,
+    events: impl Iterator<Item = LogJobEvent>,
+) -> io::Result<LogJurnal> {
+    // can stay here after a crash
+    match fs::remove_file(tmp_path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let file = OpenOptions::new()
+        .create_new(true)
+        .append(true)
+        .open(tmp_path)?;
+    file.set_permissions(fs::metadata(path)?.permissions())?;
+
+    let mut writer = BufWriter::new(&file);
+    for event in events {
+        writeln!(writer, "{}", encode_event(&event))?;
+    }
+    writer.flush()?;
+    drop(writer);
+
+    file.sync_all()?;
+    let len = file.metadata()?.len();
+    Ok(LogJurnal::with_disk(Box::new(file), len))
 }
 
 // makes a new or renamed file name survive a power cut
@@ -402,9 +452,15 @@ mod tests {
             .into_owned();
         fs::write(&path, "ADD 1 a\nTAKE 1\nCONFIRM 1\n").unwrap();
 
-        rewrite_journal(&path, &[LogJobEvent::LastId(1)]).unwrap();
-
+        let mut journal = rewrite_journal(&path, [LogJobEvent::LastId(1)].into_iter()).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "LAST_ID 1\n");
+        assert_eq!(journal.size(), 10);
+
+        // returned journal writes to the new file
+        journal
+            .write(&[LogJobEvent::Add(2, "b".to_string())])
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "LAST_ID 1\nADD 2 b\n");
         assert!(!Path::new(&format!("{path}.tmp")).exists());
         let _ = fs::remove_file(&path);
     }
@@ -532,5 +588,24 @@ mod tests {
     fn add_without_payload_is_error() {
         assert!(decode_event("ADD").is_err());
         assert!(decode_event("ADD 1").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rewrite_keeps_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = std::env::temp_dir()
+            .join(format!("spindle-{}-mode.log", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        fs::write(&path, "ADD 1 a\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        rewrite_journal(&path, [LogJobEvent::LastId(1)].into_iter()).unwrap();
+
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let _ = fs::remove_file(&path);
     }
 }
