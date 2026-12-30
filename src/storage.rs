@@ -1,5 +1,5 @@
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     io,
     io::Write,
     path::Path,
@@ -82,6 +82,21 @@ impl LogJurnal {
     // true = file and memory can differ, only a restart (replay) fixes it
     pub fn is_broken(&self) -> bool {
         self.broken
+    }
+}
+
+// one journal = one server, lock lives as long as the returned file is open.
+// Separate file, because rewrite_journal puts a new file in place of the journal
+pub fn lock_journal(path: &str) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(format!("{path}.lock"))?;
+
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(io::Error::other("other server already uses it")),
+        Err(TryLockError::Error(e)) => Err(e),
     }
 }
 

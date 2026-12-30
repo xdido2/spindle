@@ -28,10 +28,11 @@ pub fn handle_line(line: &str, queue: &mut Queue) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::queue::Rules;
 
     #[test]
     fn ping_returns_pong() {
-        let mut q = Queue::new();
+        let mut q = Queue::new(Rules::default());
 
         assert_eq!(handle_line("PING", &mut q), "PONG");
         assert_eq!(handle_line("ping\r\n", &mut q), "PONG");
@@ -39,7 +40,7 @@ mod tests {
 
     #[test]
     fn ping_does_not_touch_queue() {
-        let mut q = Queue::new();
+        let mut q = Queue::new(Rules::default());
         handle_line("ADD a", &mut q);
 
         handle_line("PING", &mut q);
@@ -51,7 +52,7 @@ mod tests {
 
     #[test]
     fn add_returns_ok_with_id() {
-        let mut q = Queue::new();
+        let mut q = Queue::new(Rules::default());
 
         assert_eq!(handle_line("ADD hello", &mut q), "OK 1");
         assert_eq!(handle_line("ADD world", &mut q), "OK 2");
@@ -59,7 +60,7 @@ mod tests {
 
     #[test]
     fn take_returns_id_and_payload() {
-        let mut q = Queue::new();
+        let mut q = Queue::new(Rules::default());
         handle_line("ADD hello big world", &mut q);
 
         assert_eq!(handle_line("TAKE", &mut q), "OK 1 1 hello big world");
@@ -67,14 +68,14 @@ mod tests {
 
     #[test]
     fn take_on_empty_queue_returns_empty() {
-        let mut q = Queue::new();
+        let mut q = Queue::new(Rules::default());
 
         assert_eq!(handle_line("TAKE", &mut q), "EMPTY");
     }
 
     #[test]
     fn take_gives_jobs_in_fifo_order() {
-        let mut q = Queue::new();
+        let mut q = Queue::new(Rules::default());
         handle_line("ADD a", &mut q);
         handle_line("ADD b", &mut q);
 
@@ -85,7 +86,7 @@ mod tests {
 
     #[test]
     fn confirm_taken_job_returns_ok() {
-        let mut q = Queue::new();
+        let mut q = Queue::new(Rules::default());
         handle_line("ADD a", &mut q);
         handle_line("TAKE", &mut q);
 
@@ -94,7 +95,7 @@ mod tests {
 
     #[test]
     fn confirm_twice_returns_not_found_second_time() {
-        let mut q = Queue::new();
+        let mut q = Queue::new(Rules::default());
         handle_line("ADD a", &mut q);
         handle_line("TAKE", &mut q);
 
@@ -104,7 +105,7 @@ mod tests {
 
     #[test]
     fn confirm_not_taken_job_returns_not_found() {
-        let mut q = Queue::new();
+        let mut q = Queue::new(Rules::default());
         handle_line("ADD a", &mut q);
 
         assert_eq!(handle_line("CONFIRM 1 1", &mut q), "NOT_FOUND");
@@ -124,14 +125,14 @@ mod tests {
 
     #[test]
     fn confirm_unknown_id_returns_not_found() {
-        let mut q = Queue::new();
+        let mut q = Queue::new(Rules::default());
 
         assert_eq!(handle_line("CONFIRM 42 1", &mut q), "NOT_FOUND");
     }
 
     #[test]
     fn bad_input_returns_err_and_does_not_touch_queue() {
-        let mut q = Queue::new();
+        let mut q = Queue::new(Rules::default());
 
         assert!(handle_line("", &mut q).starts_with("Err: "));
         assert!(handle_line("DELETE 1", &mut q).starts_with("Err: "));
@@ -143,7 +144,7 @@ mod tests {
 
     #[test]
     fn trailing_newline_from_socket_is_ignored() {
-        let mut q = Queue::new();
+        let mut q = Queue::new(Rules::default());
 
         assert_eq!(handle_line("ADD hello\r\n", &mut q), "OK 1");
         assert_eq!(handle_line("TAKE\n", &mut q), "OK 1 1 hello");

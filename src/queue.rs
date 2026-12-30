@@ -1,13 +1,30 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    fs::File,
     io,
     time::{Duration, Instant},
 };
 
-use crate::storage::{LogJobEvent, LogJurnal, invalid_data, load_events, rewrite_journal};
+use crate::storage::{
+    LogJobEvent, LogJurnal, invalid_data, load_events, lock_journal, rewrite_journal,
+};
 
-const MAX_RETRY_ATTEMPTS: u32 = 3;
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+#[derive(Debug, Clone)]
+pub struct Rules {
+    pub timeout: Duration, // for one try
+    pub max_tries: u32,
+    pub max_jobs: usize, // all jobs in memory, set aside ones too
+}
+
+impl Default for Rules {
+    fn default() -> Rules {
+        Rules {
+            timeout: Duration::from_secs(30),
+            max_tries: 3,
+            max_jobs: 1_000_000,
+        }
+    }
+}
 
 struct Job {
     payload: String,
@@ -30,8 +47,9 @@ pub struct Queue {
     dead: BTreeSet<u64>,
     next_place: u64,
     next_id: u64, // broker gives id
-    timeout: Duration,
+    rules: Rules,
     log_jurnal: Option<LogJurnal>, // None in tests, only memory
+    _lock: Option<File>,           // held till the queue is dropped
 }
 
 #[derive(Debug, PartialEq)]
@@ -43,11 +61,7 @@ pub enum ConfirmResult {
 
 // Need to implement 3 queue commands: add, take, confirm!
 impl Queue {
-    pub fn new() -> Queue {
-        Queue::with_timeout(DEFAULT_TIMEOUT)
-    }
-
-    pub fn with_timeout(timeout: Duration) -> Queue {
+    pub fn new(rules: Rules) -> Queue {
         Queue {
             jobs: HashMap::new(),
             waiting: BTreeMap::new(),
@@ -55,16 +69,28 @@ impl Queue {
             dead: BTreeSet::new(),
             next_place: 0,
             next_id: 0,
-            timeout,
+            rules,
             log_jurnal: None,
+            _lock: None,
         }
     }
 
-    pub fn open(path: &str) -> io::Result<Queue> {
+    #[cfg(test)]
+    pub fn with_timeout(timeout: Duration) -> Queue {
+        Queue::new(Rules {
+            timeout,
+            ..Rules::default()
+        })
+    }
+
+    pub fn open(path: &str, rules: Rules) -> io::Result<Queue> {
+        // before reading: load_events can cut the file that other server writes now
+        let lock = lock_journal(path)?;
+
         let events = load_events(path)?;
         let journal_len = events.len();
 
-        let mut queue = Queue::new();
+        let mut queue = Queue::new(rules);
         for (index, event) in events.into_iter().enumerate() {
             queue
                 .apply(event)
@@ -78,6 +104,7 @@ impl Queue {
         }
 
         queue.log_jurnal = Some(LogJurnal::open(path)?);
+        queue._lock = Some(lock);
         Ok(queue)
     }
 
@@ -201,6 +228,10 @@ impl Queue {
     }
 
     pub fn add(&mut self, payload: String) -> io::Result<u64> {
+        if self.jobs.len() >= self.rules.max_jobs {
+            return Err(io::Error::other("queue is full"));
+        }
+
         let job_id = self.next_id + 1;
         self.change(vec![LogJobEvent::Add(job_id, payload)])?;
         Ok(job_id)
@@ -228,9 +259,9 @@ impl Queue {
         let expired: Vec<LogJobEvent> = self
             .taken
             .iter()
-            .take_while(|(taken_at, _)| taken_at.elapsed() >= self.timeout)
+            .take_while(|(taken_at, _)| taken_at.elapsed() >= self.rules.timeout)
             .map(|&(_, id)| {
-                if self.jobs[&id].tries >= MAX_RETRY_ATTEMPTS {
+                if self.jobs[&id].tries >= self.rules.max_tries {
                     LogJobEvent::Dead(id)
                 } else {
                     LogJobEvent::Requeue(id)
@@ -280,7 +311,7 @@ mod tests {
     use crate::storage::fake_disk::FakeDisk;
 
     fn queue_on(disk: &FakeDisk) -> Queue {
-        let mut q = Queue::new();
+        let mut q = Queue::new(Rules::default());
         q.log_jurnal = Some(LogJurnal::with_disk(Box::new(disk.clone()), 0));
         q
     }
@@ -315,7 +346,7 @@ mod tests {
 
     #[test]
     fn take_returns_jobs_in_fifo_order() {
-        let mut q: Queue = Queue::new();
+        let mut q: Queue = Queue::new(Rules::default());
         let first_id: u64 = q.add("a".to_string()).unwrap();
         let second_id: u64 = q.add("b".to_string()).unwrap();
 
@@ -325,14 +356,14 @@ mod tests {
 
     #[test]
     fn take_on_empty_queue_returns_none() {
-        let mut q: Queue = Queue::new();
+        let mut q: Queue = Queue::new(Rules::default());
 
         assert_eq!(q.take().unwrap(), None);
     }
 
     #[test]
     fn add_return_unique_id_when_created() {
-        let mut q: Queue = Queue::new();
+        let mut q: Queue = Queue::new(Rules::default());
         let id1: u64 = q.add("a".to_string()).unwrap();
         let id2: u64 = q.add("b".to_string()).unwrap();
         let id3: u64 = q.add("c".to_string()).unwrap();
@@ -344,7 +375,7 @@ mod tests {
 
     #[test]
     fn confirm_taken_job_returns_true() {
-        let mut q: Queue = Queue::new();
+        let mut q: Queue = Queue::new(Rules::default());
         let id1: u64 = q.add("a".to_string()).unwrap();
         let id2: u64 = q.add("b".to_string()).unwrap();
 
@@ -357,7 +388,7 @@ mod tests {
 
     #[test]
     fn confirm_unknown_id_returns_false() {
-        let mut q: Queue = Queue::new();
+        let mut q: Queue = Queue::new(Rules::default());
 
         assert_eq!(q.confirm(1, 1).unwrap(), ConfirmResult::NotFound);
         assert_eq!(q.confirm(2, 1).unwrap(), ConfirmResult::NotFound);
@@ -365,7 +396,7 @@ mod tests {
 
     #[test]
     fn confirm_same_job_twice_returns_false_second_time() {
-        let mut q: Queue = Queue::new();
+        let mut q: Queue = Queue::new(Rules::default());
         let id: u64 = q.add('a'.to_string()).unwrap();
         q.take().unwrap();
 
@@ -375,7 +406,7 @@ mod tests {
 
     #[test]
     fn confirm_not_taken_job_returns_false() {
-        let mut q: Queue = Queue::new();
+        let mut q: Queue = Queue::new(Rules::default());
         let id: u64 = q.add("a".to_string()).unwrap();
 
         assert_eq!(q.confirm(id, 1).unwrap(), ConfirmResult::NotFound);
@@ -438,7 +469,7 @@ mod tests {
         let mut q = Queue::with_timeout(SHORT);
         q.add("a".to_string()).unwrap();
 
-        for try_no in 1..=MAX_RETRY_ATTEMPTS {
+        for try_no in 1..=Rules::default().max_tries {
             assert_eq!(q.take().unwrap(), Some((1, try_no, "a".to_string())));
             wait_past_timeout();
         }
@@ -468,7 +499,7 @@ mod tests {
 
         wait_past_timeout();
         assert_eq!(q.take().unwrap(), Some((id, 2, "a".to_string())));
-        q.timeout = DEFAULT_TIMEOUT;
+        q.rules = Rules::default();
 
         assert_eq!(q.confirm(id, 1).unwrap(), ConfirmResult::Expired);
         assert_eq!(q.confirm(id, 2).unwrap(), ConfirmResult::Confirmed);
@@ -476,7 +507,7 @@ mod tests {
 
     #[test]
     fn confirm_of_a_try_that_never_was_returns_not_found() {
-        let mut q = Queue::new();
+        let mut q = Queue::new(Rules::default());
         let id = q.add("a".to_string()).unwrap();
         q.take().unwrap();
 
@@ -513,7 +544,7 @@ mod tests {
         let mut q = Queue::with_timeout(SHORT);
         let id = q.add("a".to_string()).unwrap();
 
-        for _ in 0..MAX_RETRY_ATTEMPTS {
+        for _ in 0..Rules::default().max_tries {
             q.take().unwrap();
             wait_past_timeout();
         }
@@ -525,8 +556,8 @@ mod tests {
     #[test]
     fn late_confirm_changes_nothing_in_the_journal() {
         let path = temp_log("late-confirm");
-        let mut q = Queue::open(&path).unwrap();
-        q.timeout = Duration::ZERO;
+        let mut q = Queue::open(&path, Rules::default()).unwrap();
+        q.rules.timeout = Duration::ZERO;
         let id = q.add("a".to_string()).unwrap();
         q.take().unwrap();
 
@@ -534,7 +565,7 @@ mod tests {
 
         let log = std::fs::read_to_string(&path).unwrap();
         assert_eq!(log, "ADD 1 a\nTAKE 1\nREQUEUE 1\n");
-        let _ = std::fs::remove_file(&path);
+        clean(&path);
     }
 
     #[test]
@@ -549,17 +580,23 @@ mod tests {
         assert_eq!(q.confirm(second, 1).unwrap(), ConfirmResult::Confirmed);
     }
 
+    // journal in its own folder, lock file lives there too
     fn temp_log(name: &str) -> String {
-        let path = std::env::temp_dir().join(format!("spindle-{}-{name}.log", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        path.to_string_lossy().into_owned()
+        let dir = std::env::temp_dir().join(format!("spindle-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("queue.log").to_string_lossy().into_owned()
+    }
+
+    fn clean(path: &str) {
+        let _ = std::fs::remove_dir_all(std::path::Path::new(path).parent().unwrap());
     }
 
     #[test]
     fn expired_job_is_logged_as_requeue() {
         let path = temp_log("requeue");
-        let mut q = Queue::open(&path).unwrap();
-        q.timeout = Duration::ZERO;
+        let mut q = Queue::open(&path, Rules::default()).unwrap();
+        q.rules.timeout = Duration::ZERO;
 
         q.add("a".to_string()).unwrap();
         q.take().unwrap();
@@ -567,14 +604,14 @@ mod tests {
 
         let log = std::fs::read_to_string(&path).unwrap();
         assert_eq!(log, "ADD 1 a\nTAKE 1\nREQUEUE 1\nTAKE 1\n");
-        let _ = std::fs::remove_file(&path);
+        clean(&path);
     }
 
     #[test]
     fn job_out_of_tries_is_logged_as_dead() {
         let path = temp_log("dead");
-        let mut q = Queue::open(&path).unwrap();
-        q.timeout = Duration::ZERO;
+        let mut q = Queue::open(&path, Rules::default()).unwrap();
+        q.rules.timeout = Duration::ZERO;
 
         q.add("a".to_string()).unwrap();
         for _ in 0..4 {
@@ -584,28 +621,28 @@ mod tests {
         let log = std::fs::read_to_string(&path).unwrap();
         assert!(log.ends_with("TAKE 1\nDEAD 1\n"), "log was: {log}");
         assert!(!log.contains("REQUEUE 1\nDEAD"));
-        let _ = std::fs::remove_file(&path);
+        clean(&path);
     }
 
     // fake restart: drop queue, open same journal
     fn restart(q: Queue, path: &str) -> Queue {
         drop(q);
-        Queue::open(path).unwrap()
+        Queue::open(path, Rules::default()).unwrap()
     }
 
     #[test]
     fn missing_journal_means_empty_queue() {
         let path = temp_log("missing");
-        let mut q = Queue::open(&path).unwrap();
+        let mut q = Queue::open(&path, Rules::default()).unwrap();
 
         assert_eq!(q.take().unwrap(), None);
-        let _ = std::fs::remove_file(&path);
+        clean(&path);
     }
 
     #[test]
     fn waiting_jobs_survive_a_restart_and_ids_keep_growing() {
         let path = temp_log("waiting");
-        let mut q = Queue::open(&path).unwrap();
+        let mut q = Queue::open(&path, Rules::default()).unwrap();
         q.add("a".to_string()).unwrap();
         q.add("b".to_string()).unwrap();
 
@@ -614,13 +651,13 @@ mod tests {
         assert_eq!(q.take().unwrap(), Some((1, 1, "a".to_string())));
         assert_eq!(q.take().unwrap(), Some((2, 1, "b".to_string())));
         assert_eq!(q.take().unwrap(), Some((3, 1, "c".to_string())));
-        let _ = std::fs::remove_file(&path);
+        clean(&path);
     }
 
     #[test]
     fn confirmed_job_is_not_restored() {
         let path = temp_log("confirmed");
-        let mut q = Queue::open(&path).unwrap();
+        let mut q = Queue::open(&path, Rules::default()).unwrap();
         q.add("a".to_string()).unwrap();
         q.add("b".to_string()).unwrap();
         q.take().unwrap();
@@ -629,44 +666,44 @@ mod tests {
         let mut q = restart(q, &path);
         assert_eq!(q.take().unwrap(), Some((2, 1, "b".to_string())));
         assert_eq!(q.take().unwrap(), None);
-        let _ = std::fs::remove_file(&path);
+        clean(&path);
     }
 
     #[test]
     fn taken_but_unconfirmed_job_is_still_in_progress_after_restart() {
         let path = temp_log("in-progress");
-        let mut q = Queue::open(&path).unwrap();
+        let mut q = Queue::open(&path, Rules::default()).unwrap();
         q.add("a".to_string()).unwrap();
         q.take().unwrap();
 
         let mut q = restart(q, &path);
         assert_eq!(q.take().unwrap(), None);
         assert_eq!(q.confirm(1, 1).unwrap(), ConfirmResult::Confirmed);
-        let _ = std::fs::remove_file(&path);
+        clean(&path);
     }
 
     #[test]
     fn requeued_job_is_waiting_again_after_restart() {
         let path = temp_log("requeued");
-        let mut q = Queue::open(&path).unwrap();
-        q.timeout = Duration::ZERO;
+        let mut q = Queue::open(&path, Rules::default()).unwrap();
+        q.rules.timeout = Duration::ZERO;
         q.add("a".to_string()).unwrap();
         q.take().unwrap();
         // expired job goes back to queue and taken again
         q.take().unwrap();
-        q.timeout = DEFAULT_TIMEOUT;
+        q.rules = Rules::default();
 
         let mut q = restart(q, &path);
         assert_eq!(q.take().unwrap(), None);
         assert_eq!(q.confirm(1, 2).unwrap(), ConfirmResult::Confirmed);
-        let _ = std::fs::remove_file(&path);
+        clean(&path);
     }
 
     #[test]
     fn dead_job_stays_dead_after_restart() {
         let path = temp_log("dead-restart");
-        let mut q = Queue::open(&path).unwrap();
-        q.timeout = Duration::ZERO;
+        let mut q = Queue::open(&path, Rules::default()).unwrap();
+        q.rules.timeout = Duration::ZERO;
         q.add("a".to_string()).unwrap();
         for _ in 0..4 {
             q.take().unwrap();
@@ -675,14 +712,14 @@ mod tests {
         let mut q = restart(q, &path);
         assert_eq!(q.take().unwrap(), None);
         assert_eq!(q.dead.len(), 1);
-        let _ = std::fs::remove_file(&path);
+        clean(&path);
     }
 
     #[test]
     fn tries_are_counted_across_a_restart() {
         let path = temp_log("tries");
-        let mut q = Queue::open(&path).unwrap();
-        q.timeout = Duration::ZERO;
+        let mut q = Queue::open(&path, Rules::default()).unwrap();
+        q.rules.timeout = Duration::ZERO;
         q.add("a".to_string()).unwrap();
         q.take().unwrap();
         q.take().unwrap();
@@ -690,10 +727,10 @@ mod tests {
 
         // 3 tries used, next expiry = dead
         let mut q = restart(q, &path);
-        q.timeout = Duration::ZERO;
+        q.rules.timeout = Duration::ZERO;
         assert_eq!(q.take().unwrap(), None);
         assert_eq!(q.dead.len(), 1);
-        let _ = std::fs::remove_file(&path);
+        clean(&path);
     }
 
     #[test]
@@ -701,7 +738,7 @@ mod tests {
         let path = temp_log("torn");
         std::fs::write(&path, "ADD 1 a\nADD 2 hal").unwrap();
 
-        let mut q = Queue::open(&path).unwrap();
+        let mut q = Queue::open(&path, Rules::default()).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "ADD 1 a\n");
 
         // half written job doesn't take the id
@@ -710,7 +747,7 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "ADD 1 a\nADD 2 b\n"
         );
-        let _ = std::fs::remove_file(&path);
+        clean(&path);
     }
 
     #[test]
@@ -718,16 +755,18 @@ mod tests {
         let path = temp_log("broken");
         std::fs::write(&path, "ADD 1 a\nNONSENSE\nADD 2 b\n").unwrap();
 
-        let err = Queue::open(&path).err().expect("must not start");
+        let err = Queue::open(&path, Rules::default())
+            .err()
+            .expect("must not start");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("line 2"), "got: {err}");
-        let _ = std::fs::remove_file(&path);
+        clean(&path);
     }
 
     #[test]
     fn journal_is_compacted_on_start() {
         let path = temp_log("compact");
-        let mut q = Queue::open(&path).unwrap();
+        let mut q = Queue::open(&path, Rules::default()).unwrap();
         q.add("a".to_string()).unwrap();
         q.add("b".to_string()).unwrap();
         q.add("c".to_string()).unwrap();
@@ -743,13 +782,13 @@ mod tests {
         assert_eq!(q.take().unwrap(), Some((3, 1, "c".to_string())));
         assert_eq!(q.confirm(2, 1).unwrap(), ConfirmResult::Confirmed);
         assert_eq!(q.add("d".to_string()).unwrap(), 4);
-        let _ = std::fs::remove_file(&path);
+        clean(&path);
     }
 
     #[test]
     fn ids_keep_growing_when_every_job_is_confirmed() {
         let path = temp_log("compact-empty");
-        let mut q = Queue::open(&path).unwrap();
+        let mut q = Queue::open(&path, Rules::default()).unwrap();
         q.add("a".to_string()).unwrap();
         q.take().unwrap();
         q.confirm(1, 1).unwrap();
@@ -757,13 +796,13 @@ mod tests {
         let mut q = restart(q, &path);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "LAST_ID 1\n");
         assert_eq!(q.add("b".to_string()).unwrap(), 2);
-        let _ = std::fs::remove_file(&path);
+        clean(&path);
     }
 
     #[test]
     fn compacted_journal_keeps_order_and_tries() {
         let path = temp_log("compact-tries");
-        let mut q = Queue::open(&path).unwrap();
+        let mut q = Queue::open(&path, Rules::default()).unwrap();
         // done jobs, compaction drops them
         for _ in 0..3 {
             let id = q.add("done".to_string()).unwrap();
@@ -772,7 +811,7 @@ mod tests {
         }
         q.add("a".to_string()).unwrap();
         q.add("b".to_string()).unwrap();
-        q.timeout = Duration::ZERO;
+        q.rules.timeout = Duration::ZERO;
         q.take().unwrap(); // takes 4
         q.take().unwrap(); // 4 expired, goes behind 5, takes 5
 
@@ -787,18 +826,18 @@ mod tests {
         assert_eq!(q.take().unwrap(), Some((4, 2, "a".to_string())));
         assert_eq!(q.jobs[&4].tries, 2);
         assert_eq!(q.confirm(5, 1).unwrap(), ConfirmResult::Confirmed);
-        let _ = std::fs::remove_file(&path);
+        clean(&path);
     }
 
     #[test]
     fn dead_job_survives_compaction() {
         let path = temp_log("compact-dead");
-        let mut q = Queue::open(&path).unwrap();
+        let mut q = Queue::open(&path, Rules::default()).unwrap();
         let id = q.add("done".to_string()).unwrap();
         q.take().unwrap();
         q.confirm(id, 1).unwrap();
         q.add("a".to_string()).unwrap();
-        q.timeout = Duration::ZERO;
+        q.rules.timeout = Duration::ZERO;
         for _ in 0..4 {
             q.take().unwrap();
         }
@@ -812,7 +851,7 @@ mod tests {
         assert_eq!(q.dead.len(), 1);
         assert_eq!(q.jobs[&2].tries, 3);
         assert_eq!(q.confirm(2, 1).unwrap(), ConfirmResult::Expired);
-        let _ = std::fs::remove_file(&path);
+        clean(&path);
     }
 
     #[test]
@@ -820,14 +859,14 @@ mod tests {
         let path = temp_log("compact-short");
         std::fs::write(&path, "ADD 1 a\nADD 2 b\n").unwrap();
 
-        let q = Queue::open(&path).unwrap();
+        let q = Queue::open(&path, Rules::default()).unwrap();
         drop(q);
 
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "ADD 1 a\nADD 2 b\n"
         );
-        let _ = std::fs::remove_file(&path);
+        clean(&path);
     }
 
     #[test]
@@ -835,9 +874,11 @@ mod tests {
         let path = temp_log("unknown-job");
         std::fs::write(&path, "ADD 1 a\nCONFIRM 1\n").unwrap();
 
-        let err = Queue::open(&path).err().expect("must not start");
+        let err = Queue::open(&path, Rules::default())
+            .err()
+            .expect("must not start");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        let _ = std::fs::remove_file(&path);
+        clean(&path);
     }
 
     #[test]
@@ -845,14 +886,16 @@ mod tests {
         let path = temp_log("same-id");
         std::fs::write(&path, "ADD 1 a\nADD 1 b\n").unwrap();
 
-        let err = Queue::open(&path).err().expect("must not start");
+        let err = Queue::open(&path, Rules::default())
+            .err()
+            .expect("must not start");
         assert!(err.to_string().contains("line 2"), "got: {err}");
-        let _ = std::fs::remove_file(&path);
+        clean(&path);
     }
 
     #[test]
     fn indexes_hold_only_live_jobs() {
-        let mut q = Queue::new();
+        let mut q = Queue::new(Rules::default());
         for _ in 0..3 {
             q.add("a".to_string()).unwrap();
         }
@@ -891,10 +934,39 @@ mod tests {
             q.take().unwrap();
         }
         disk.0.lock().unwrap().syncs = 0;
-        q.timeout = Duration::ZERO;
+        q.rules.timeout = Duration::ZERO;
 
         assert_eq!(q.confirm(1, 1).unwrap(), ConfirmResult::Expired);
         assert_eq!(q.waiting.len(), 100);
         assert_eq!(disk.0.lock().unwrap().syncs, 1);
+    }
+
+    #[test]
+    fn second_server_cannot_open_the_same_journal() {
+        let path = temp_log("lock");
+        let q = Queue::open(&path, Rules::default()).unwrap();
+
+        let err = Queue::open(&path, Rules::default()).err().expect("locked");
+        assert!(err.to_string().contains("other server"), "got: {err}");
+
+        drop(q);
+        assert!(Queue::open(&path, Rules::default()).is_ok());
+        clean(&path);
+    }
+
+    #[test]
+    fn full_queue_refuses_new_jobs_until_one_is_done() {
+        let mut q = Queue::new(Rules {
+            max_jobs: 2,
+            ..Rules::default()
+        });
+        q.add("a".to_string()).unwrap();
+        q.add("b".to_string()).unwrap();
+        assert!(q.add("c".to_string()).is_err());
+
+        q.take().unwrap();
+        assert!(q.add("c".to_string()).is_err());
+        q.confirm(1, 1).unwrap();
+        assert_eq!(q.add("c".to_string()).unwrap(), 3);
     }
 }

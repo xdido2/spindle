@@ -1,139 +1,18 @@
+mod common;
+
 use std::{
-    env, fs,
-    io::{self, BufRead, BufReader, Write},
-    net::TcpStream,
-    path::PathBuf,
-    process::{Child, Command, Stdio},
-    sync::{
-        Mutex, MutexGuard,
-        atomic::{AtomicU32, Ordering},
-    },
+    fs,
+    io::{BufRead, BufReader},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-static PORT_LOCK: Mutex<()> = Mutex::new(());
-static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
-const ADDR: &str = "127.0.0.1:8084";
-
-struct Server {
-    child: Child,
-    // The server runs in its own folder, so its journal never leaks between tests.
-    dir: PathBuf,
-    keep_dir: bool,
-    _guard: MutexGuard<'static, ()>,
-}
-
-fn fresh_dir() -> PathBuf {
-    let n = NEXT_DIR.fetch_add(1, Ordering::SeqCst);
-    let dir = env::temp_dir().join(format!("spindle-tcp-{}-{n}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-impl Server {
-    fn start() -> Server {
-        Server::start_in(fresh_dir())
-    }
-
-    // Starts a server in an existing folder: its journal is replayed.
-    fn start_in(dir: PathBuf) -> Server {
-        let guard = PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
-        assert!(
-            TcpStream::connect(ADDR).is_err(),
-            "port 8084 is already in use: stop the server you started by hand"
-        );
-
-        let mut child = Command::new(env!("CARGO_BIN_EXE_spindle"))
-            .current_dir(&dir)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("failed to start the server binary");
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while TcpStream::connect(ADDR).is_err() {
-            assert!(child.try_wait().unwrap().is_none(), "server exited early");
-            assert!(Instant::now() < deadline, "server did not start in time");
-            thread::sleep(Duration::from_millis(20));
-        }
-
-        Server {
-            child,
-            dir,
-            keep_dir: false,
-            _guard: guard,
-        }
-    }
-
-    // Like `kill -9`: no goodbye, no flush. The folder (and journal) stays.
-    fn crash(mut self) -> PathBuf {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        self.keep_dir = true;
-        self.dir.clone()
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if !self.keep_dir {
-            let _ = fs::remove_dir_all(&self.dir);
-        }
-    }
-}
-
-struct Client {
-    reader: BufReader<TcpStream>,
-    writer: TcpStream,
-}
-
-impl Client {
-    fn connect() -> Client {
-        let writer = TcpStream::connect(ADDR).unwrap();
-        // A hung server must fail the test, not hang it.
-        writer
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let reader = BufReader::new(writer.try_clone().unwrap());
-        Client { reader, writer }
-    }
-
-    fn send_raw(&mut self, text: &str) {
-        self.send_bytes(text.as_bytes());
-    }
-
-    fn send_bytes(&mut self, bytes: &[u8]) {
-        self.writer.write_all(bytes).unwrap();
-    }
-
-    fn try_read_line(&mut self) -> io::Result<String> {
-        let mut line = String::new();
-        if self.reader.read_line(&mut line)? == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        Ok(line.trim_end().to_string())
-    }
-
-    fn read_line(&mut self) -> String {
-        self.try_read_line().expect("no response from server")
-    }
-
-    // One command, one response line.
-    fn request(&mut self, command: &str) -> String {
-        self.send_raw(&format!("{command}\n"));
-        self.read_line()
-    }
-}
+use common::{Client, Server, command, fresh_dir, run_to_exit};
 
 #[test]
 fn add_take_confirm_work_over_the_socket() {
-    let _server = Server::start();
-    let mut client = Client::connect();
+    let server = Server::start();
+    let mut client = server.connect();
 
     assert_eq!(client.request("ADD hello"), "OK 1");
     assert_eq!(client.request("ADD world"), "OK 2");
@@ -145,16 +24,16 @@ fn add_take_confirm_work_over_the_socket() {
 
 #[test]
 fn take_on_empty_queue_says_empty() {
-    let _server = Server::start();
-    let mut client = Client::connect();
+    let server = Server::start();
+    let mut client = server.connect();
 
     assert_eq!(client.request("TAKE"), "EMPTY");
 }
 
 #[test]
 fn several_commands_in_one_write_get_several_answers() {
-    let _server = Server::start();
-    let mut client = Client::connect();
+    let server = Server::start();
+    let mut client = server.connect();
 
     client.send_raw("ADD a\nADD b\nTAKE\n");
 
@@ -165,8 +44,8 @@ fn several_commands_in_one_write_get_several_answers() {
 
 #[test]
 fn one_command_split_across_writes_is_still_one_command() {
-    let _server = Server::start();
-    let mut client = Client::connect();
+    let server = Server::start();
+    let mut client = server.connect();
 
     client.send_raw("AD");
     thread::sleep(Duration::from_millis(100));
@@ -180,8 +59,8 @@ fn one_command_split_across_writes_is_still_one_command() {
 
 #[test]
 fn bad_input_gets_an_error_and_keeps_the_connection() {
-    let _server = Server::start();
-    let mut client = Client::connect();
+    let server = Server::start();
+    let mut client = server.connect();
 
     assert!(client.request("BOGUS").starts_with("Err"));
     assert!(client.request("").starts_with("Err"));
@@ -194,8 +73,8 @@ fn bad_input_gets_an_error_and_keeps_the_connection() {
 
 #[test]
 fn crlf_line_endings_are_accepted() {
-    let _server = Server::start();
-    let mut client = Client::connect();
+    let server = Server::start();
+    let mut client = server.connect();
 
     client.send_raw("ADD hi\r\n");
 
@@ -204,21 +83,21 @@ fn crlf_line_endings_are_accepted() {
 
 #[test]
 fn queue_state_survives_a_reconnect() {
-    let _server = Server::start();
+    let server = Server::start();
 
-    let mut first = Client::connect();
+    let mut first = server.connect();
     assert_eq!(first.request("ADD keep"), "OK 1");
     drop(first);
 
-    let mut second = Client::connect();
+    let mut second = server.connect();
     assert_eq!(second.request("TAKE"), "OK 1 1 keep");
 }
 
 #[test]
 fn command_cut_by_a_disconnect_is_not_executed() {
-    let _server = Server::start();
+    let server = Server::start();
 
-    let mut client = Client::connect();
+    let mut client = server.connect();
     for n in 1..=12 {
         assert_eq!(client.request("ADD x"), format!("OK {n}"));
         client.request("TAKE");
@@ -228,14 +107,14 @@ fn command_cut_by_a_disconnect_is_not_executed() {
     client.send_raw("CONFIRM 1 1");
     drop(client);
 
-    let mut next = Client::connect();
+    let mut next = server.connect();
     assert_eq!(next.request("CONFIRM 1 1"), "OK");
 }
 
 #[test]
 fn too_long_line_gets_an_error_and_keeps_the_connection() {
-    let _server = Server::start();
-    let mut client = Client::connect();
+    let server = Server::start();
+    let mut client = server.connect();
 
     client.send_raw("ADD ");
     for _ in 0..3 {
@@ -249,8 +128,8 @@ fn too_long_line_gets_an_error_and_keeps_the_connection() {
 
 #[test]
 fn bad_utf8_gets_an_error_and_keeps_the_connection() {
-    let _server = Server::start();
-    let mut client = Client::connect();
+    let server = Server::start();
+    let mut client = server.connect();
 
     client.send_bytes(b"ADD \xff\xfe\n");
 
@@ -264,13 +143,13 @@ fn bad_utf8_gets_an_error_and_keeps_the_connection() {
 
 #[test]
 fn second_client_waits_until_the_first_one_leaves() {
-    let _server = Server::start();
+    let server = Server::start();
 
-    let mut first = Client::connect();
+    let mut first = server.connect();
     assert_eq!(first.request("ADD x"), "OK 1");
 
     // The server is single-threaded and busy with `first`.
-    let mut second = Client::connect();
+    let mut second = server.connect();
     second
         .writer
         .set_read_timeout(Some(Duration::from_millis(300)))
@@ -293,7 +172,7 @@ fn second_client_waits_until_the_first_one_leaves() {
 #[test]
 fn state_survives_a_killed_server() {
     let server = Server::start();
-    let mut client = Client::connect();
+    let mut client = server.connect();
 
     assert_eq!(client.request("ADD a"), "OK 1");
     assert_eq!(client.request("ADD b"), "OK 2");
@@ -305,8 +184,8 @@ fn state_survives_a_killed_server() {
     let dir = server.crash();
     drop(client);
 
-    let _server = Server::start_in(dir);
-    let mut client = Client::connect();
+    let server = Server::start_in(dir, &[]);
+    let mut client = server.connect();
 
     // 1 was confirmed, 2 is still in progress, 3 is still waiting.
     assert_eq!(client.request("TAKE"), "OK 3 1 c");
@@ -315,4 +194,86 @@ fn state_survives_a_killed_server() {
     assert_eq!(client.request("CONFIRM 1 1"), "NOT_FOUND");
     // Ids go on after the old ones.
     assert_eq!(client.request("ADD d"), "OK 4");
+}
+
+#[test]
+fn settings_come_from_the_environment() {
+    let server = Server::start_with(&[
+        ("SPINDLE_JOURNAL", "jobs.log"),
+        ("SPINDLE_TIMEOUT_SECS", "1"),
+        ("SPINDLE_MAX_TRIES", "1"),
+        ("SPINDLE_MAX_JOBS", "1"),
+        ("SPINDLE_MAX_LINE_BYTES", "1024"),
+    ]);
+    let mut client = server.connect();
+
+    assert_eq!(client.request("ADD a"), "OK 1");
+    assert!(client.request("ADD b").contains("queue is full"));
+    assert!(client.request(&"x".repeat(1025)).contains("1024 bytes"));
+    assert!(server.dir.join("jobs.log").exists());
+
+    assert_eq!(client.request("TAKE"), "OK 1 1 a");
+    thread::sleep(Duration::from_millis(1100));
+    assert_eq!(client.request("TAKE"), "EMPTY");
+    assert_eq!(client.request("CONFIRM 1 1"), "EXPIRED");
+}
+
+#[test]
+fn bad_start_says_why_and_exits_with_1() {
+    let running = Server::start();
+    let dir = fresh_dir();
+    fs::write(dir.join("broken.log"), "NONSENSE\n").unwrap();
+
+    let cases = [
+        (&dir, ("SPINDLE_MAX_TRIES", "many"), "SPINDLE_MAX_TRIES"),
+        (&dir, ("SPINDLE_ADDR", running.addr.as_str()), "address"),
+        (&dir, ("SPINDLE_JOURNAL", "broken.log"), "line 1"),
+        (&running.dir, ("SPINDLE_VERBOSE", "0"), "other server"),
+    ];
+    for (dir, var, expected) in cases {
+        let output = run_to_exit(dir, &[var]);
+        let logs = String::from_utf8_lossy(&output.stderr);
+
+        assert_eq!(output.status.code(), Some(1), "{var:?}");
+        assert!(logs.contains(expected), "{var:?} got: {logs}");
+        assert!(!logs.contains("panicked"), "{var:?} got: {logs}");
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn payload_never_gets_into_logs() {
+    let server = Server::start_with(&[("SPINDLE_VERBOSE", "1")]);
+    let mut client = server.connect();
+
+    client.request("ADD secret");
+    client.request("TAKE");
+    client.request("secret");
+    client.request("CONFIRM 1 secret");
+    client.request("CONFIRM 1 1");
+    thread::sleep(Duration::from_millis(100));
+
+    let logs = server.logs();
+    assert!(logs.contains("OK 1 1"), "got: {logs}");
+    assert!(!logs.contains("secret"), "got: {logs}");
+}
+
+#[test]
+fn server_lives_when_nobody_reads_its_logs() {
+    let dir = fresh_dir();
+    let mut child = command(&dir, &[("SPINDLE_VERBOSE", "1")]).spawn().unwrap();
+    let addr = BufReader::new(child.stderr.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .find_map(|line| line.strip_prefix("listening on ").map(str::to_string))
+        .unwrap();
+
+    // the pipe is closed now, every log line fails
+    let mut client = Client::connect(&addr);
+    let replies = [client.try_request("ADD a"), client.try_request("TAKE")];
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(dir);
+    assert_eq!(replies.map(Result::unwrap), ["OK 1", "OK 1 1 a"]);
 }
