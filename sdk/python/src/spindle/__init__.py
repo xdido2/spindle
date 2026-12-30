@@ -9,12 +9,14 @@ from spindle._protocol import (
     Stats,
     Unavailable,
 )
+from spindle._sync import Spindle
 
 __all__ = [
     "AuthError",
     "DeadJob",
     "Job",
     "Rejected",
+    "Spindle",
     "SpindleError",
     "Stats",
     "Task",

@@ -5,7 +5,8 @@ import inspect
 import json
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Generic, ParamSpec, TypeVar, overload
@@ -31,6 +32,15 @@ _current: ContextVar[Job | None] = ContextVar("spindle_job", default=None)
 def current_job() -> Job | None:
     """The job that runs now. None if the function is called directly, not by a worker."""
     return _current.get()
+
+
+@contextmanager
+def running(job: Job) -> Iterator[None]:
+    token = _current.set(job)
+    try:
+        yield
+    finally:
+        _current.reset(token)
 
 
 # ---------- text of a job ----------
@@ -99,6 +109,8 @@ class JobBook(ABC, Generic[Sent]):
 
     def __init__(self) -> None:
         self._tasks: dict[str, Task[..., Any, Sent]] = {}
+        self._stopping = False
+        self._works = False
 
     @abstractmethod
     def _send(self, name: str, args: dict[str, Any]) -> Sent: ...
@@ -129,6 +141,21 @@ class JobBook(ABC, Generic[Sent]):
         task = Task(func, name, self._send)
         self._tasks[name] = task
         return task
+
+    def stop(self) -> None:
+        """Ends work() when its jobs are finished. Safe from any thread and before work()."""
+        self._stopping = True
+
+    @contextmanager
+    def _working(self) -> Iterator[None]:
+        if self._works:
+            raise RuntimeError("work() already runs, one is enough: give it more threads or tasks")
+        self._works = True
+        try:
+            yield
+        finally:
+            self._works = False
+            self._stopping = False  # work() can be called again
 
 
 def _place(func: Callable[..., Any]) -> tuple[str, str]:

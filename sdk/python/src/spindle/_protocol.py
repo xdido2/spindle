@@ -28,6 +28,13 @@ class AuthError(SpindleError):
     """The token is wrong or missing."""
 
 
+class NoReply(ConnectionError):
+    """The command was sent and may be done, but its reply is lost. Never leaves the library."""
+
+    def __init__(self, reason: Exception) -> None:
+        super().__init__(str(reason) or type(reason).__name__)  # TimeoutError has no text
+
+
 # ---------- settings ----------
 
 
@@ -36,8 +43,8 @@ class Settings:
     host: str
     port: int
     token: str | None = field(repr=False)  # never goes to logs
-    timeout: float  # wait for one reply
-    retry_for: float  # whole command with all its attempts
+    timeout: float  # wait for a connection and then for a reply
+    retry_for: float  # no new attempts after this
     connections: int
 
     @classmethod
@@ -117,6 +124,16 @@ class Stats:
     taken: int
     dead: int
     journal_bytes: int
+
+
+def is_last(part: bytes) -> bool:
+    """A reply can come in pieces, the last one ends with a line break."""
+    if not part:
+        raise ConnectionError("the server closed the connection")
+    # one command, one reply: something after it means that we read a wrong one
+    if b"\n" in part[:-1]:
+        raise ConnectionError("unexpected data after the reply")
+    return part.endswith(b"\n")
 
 
 def check_hello(settings: Settings, reply: str) -> None:
@@ -210,16 +227,15 @@ class Retry:
     def left(self) -> float:
         return self._deadline - time.monotonic()
 
-    def failed(self, error: Exception, *, sent: bool) -> float:
+    def failed(self, error: OSError) -> float:
         """Pause before the next attempt. Raises Unavailable if there is no time for it."""
-        self.maybe_done |= sent
+        self.maybe_done |= isinstance(error, NoReply)
         pause = self._pauses.next()
         if self.left() > pause:
             return pause
 
         spent = time.monotonic() - self._started
-        why = str(error) or type(error).__name__  # TimeoutError has no text
-        message = f"no answer from {self._addr} in {spent:.1f} s: {why}"
+        message = f"no answer from {self._addr} in {spent:.1f} s: {error}"
         if self.maybe_done:
             message += " (the command may be done or not)"
         raise Unavailable(message, maybe_done=self.maybe_done) from error

@@ -5,10 +5,12 @@ import pytest
 from spindle import AuthError, Rejected, SpindleError, Stats, Unavailable
 from spindle._protocol import (
     Backoff,
+    NoReply,
     Retry,
     Settings,
     check_hello,
     check_reply,
+    is_last,
     parse_id,
     parse_job,
     parse_stats,
@@ -123,6 +125,15 @@ def test_unexpected_reply_does_not_show_the_text() -> None:
         assert "secret" not in str(error.value)
 
 
+def test_reply_in_pieces() -> None:
+    assert not is_last(b"OK 1 1 he")
+    assert is_last(b"llo\n")
+    with pytest.raises(ConnectionError, match="closed"):
+        is_last(b"")
+    with pytest.raises(ConnectionError, match="unexpected data"):
+        is_last(b"OK 1\nOK 2\n")
+
+
 # ---------- sending again ----------
 
 
@@ -137,15 +148,15 @@ def test_pauses_grow_to_the_longest_and_start_again() -> None:
 
 def test_retry_gives_up_and_remembers_a_sent_attempt() -> None:
     retry = Retry("queue:1", 60)
-    assert retry.failed(ConnectionError("refused"), sent=False) < 1
+    assert retry.failed(ConnectionError("refused")) < 1
     assert not retry.maybe_done
-    retry.failed(TimeoutError(), sent=True)
+    retry.failed(NoReply(TimeoutError()))
     assert retry.maybe_done
 
     late = Retry("queue:1", 0)
     with pytest.raises(Unavailable, match=r"queue:1.*refused") as error:
-        late.failed(ConnectionError("refused"), sent=False)
+        late.failed(ConnectionError("refused"))
     assert not error.value.maybe_done
     with pytest.raises(Unavailable, match=r"TimeoutError.*may be done or not") as error:
-        late.failed(TimeoutError(), sent=True)
+        late.failed(NoReply(TimeoutError()))
     assert error.value.maybe_done

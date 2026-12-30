@@ -10,7 +10,7 @@ requires-python = ">=3.11"
 dependencies = []
 
 [dependency-groups]
-dev = ["mypy", "pytest", "ruff"]
+dev = ["mypy", "pytest", "pytest-xdist", "ruff"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/spindle"]
@@ -21,6 +21,9 @@ files = ["src", "tests"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# a hung test must fail, not hang the run
+faulthandler_timeout = 60
+faulthandler_exit_on_timeout = true
 
 [tool.ruff]
 line-length = 100
