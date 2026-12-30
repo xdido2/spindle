@@ -29,7 +29,7 @@ from spindle._protocol import (
     parse_stats,
 )
 from spindle._sockets import is_fresh, tune
-from spindle._worker import TROUBLE, Confirm, Link, find_task, log_failed, stop_on_signals
+from spindle._worker import TROUBLE, Confirm, Link, find_task, log_failed, run_task, stop_on_signals
 
 
 class _Connection:
@@ -338,7 +338,7 @@ class _Worker:
 def _call(task: Task[..., Any, Any], job: Job) -> BaseException | None:
     # returned, not raised: a future can't carry StopIteration and would hang
     try:
-        task.func(**job.args)
+        run_task(task, job)
     except (Exception, SystemExit) as error:
         return error
     return None

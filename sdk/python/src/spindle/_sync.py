@@ -35,6 +35,7 @@ from spindle._worker import (
     Link,
     find_task,
     log_failed,
+    run_task,
     stop_on_signals,
 )
 
@@ -303,7 +304,7 @@ class _Worker:
         task, job = found
         try:
             with running(job):
-                task.func(**job.args)
+                run_task(task, job)
         except (Exception, SystemExit) as error:
             log_failed(job, error)
             return

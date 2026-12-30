@@ -124,6 +124,23 @@ def test_unknown_and_foreign_jobs_are_set_aside(
     assert "secret" not in caplog.text
 
 
+def test_hidden_coroutine_is_not_a_finished_job(
+    start_server: StartServer, caplog: pytest.LogCaptureFixture
+) -> None:
+    queue = Spindle(start_server(SPINDLE_TIMEOUT_SECS="1", SPINDLE_MAX_TRIES="1").addr)
+
+    async def real() -> None: ...
+
+    @queue.job
+    def decorated() -> object:
+        return real()
+
+    decorated.add()
+    with working(queue):
+        wait_for(lambda: queue.stats().dead == 1)
+    assert "TypeError: 'decorated' gave a coroutine" in caplog.text
+
+
 def test_lost_reply_to_confirm(proxy: Proxy, caplog: pytest.LogCaptureFixture) -> None:
     queue = Spindle(proxy.addr)
     done = []

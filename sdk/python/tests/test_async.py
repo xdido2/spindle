@@ -241,6 +241,10 @@ def test_failed_jobs_do_not_stop_the_worker(
         next(iter([]))  # StopIteration can hang a future
 
     @queue.job
+    def hidden() -> object:
+        return fail.func("a usual decorator over async def")
+
+    @queue.job
     async def good() -> None:
         done.append(current_job())
 
@@ -248,16 +252,18 @@ def test_failed_jobs_do_not_stop_the_worker(
         for how in ("exit", "cancel", "error"):
             await fail.add(how)
             await fail_in_thread.add(how)
+        await hidden.add()
         await good.add()
         async with working(queue, tasks=2):
-            await wait_for(lambda: is_dead(6))
+            await wait_for(lambda: is_dead(7))
 
     async def is_dead(count: int) -> bool:
         return (await queue.stats()).dead == count
 
     asyncio.run(main())
-    assert len(done) == 1 and done[0] and done[0].id == 7
+    assert len(done) == 1 and done[0] and done[0].id == 8
     assert "bad luck" in caplog.text
+    assert "TypeError: 'hidden' gave a coroutine" in caplog.text
 
 
 def test_worker_survives_restarts_and_lost_confirms(start_server: StartServer) -> None:

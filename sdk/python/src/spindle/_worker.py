@@ -1,5 +1,6 @@
 """What both workers share: which function to run, what to say in the log, when to stop."""
 
+import inspect
 import logging
 import signal
 import threading
@@ -34,6 +35,15 @@ def find_task(
         log.error("job %s (try %s) is not run: no function %r here", job_id, try_no, job.name)
         return None
     return task, job
+
+
+def run_task(task: Task[..., Any, Any], job: Job) -> None:
+    """Runs a usual function."""
+    result = task.func(**job.args)
+    # async def under a usual decorator: nobody would run it, but the job would look done
+    if inspect.iscoroutine(result):
+        result.close()
+        raise TypeError(f"{job.name!r} gave a coroutine: some decorator hides that it is async")
 
 
 def log_failed(job: Job, error: BaseException) -> None:
