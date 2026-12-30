@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io,
     time::{Duration, Instant},
 };
@@ -10,17 +10,26 @@ const MAX_RETRY_ATTEMPTS: u32 = 3;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Job {
-    job_id: u64,
     payload: String,
     tries: u32, // also the number of the current try
-    taken_at: Option<Instant>,
+    state: State,
+}
+
+#[derive(Clone, Copy)]
+enum State {
+    Waiting(u64), // place in the queue
+    Taken(Instant),
+    Dead, // set aside, no tries left
 }
 
 pub struct Queue {
-    jobs: VecDeque<Job>, // I choose it because no shifting of elements when u get 0 indexed one.
-    in_progress: HashMap<u64, Job>, // Needed for searching data when confirm command is asked
-    dead_jobs: Vec<Job>, // storing dead jobs(after 3 tries)
-    next_id: u64,        // broker gives id
+    jobs: HashMap<u64, Job>, // every job by id
+    // indexes over jobs, so nothing is searched one by one
+    waiting: BTreeMap<u64, u64>,     // place -> id, first is the oldest
+    taken: BTreeSet<(Instant, u64)>, // (taken at, id), first expires first
+    dead: BTreeSet<u64>,
+    next_place: u64,
+    next_id: u64, // broker gives id
     timeout: Duration,
     log_jurnal: Option<LogJurnal>, // None in tests, only memory
 }
@@ -40,9 +49,11 @@ impl Queue {
 
     pub fn with_timeout(timeout: Duration) -> Queue {
         Queue {
-            jobs: VecDeque::new(),
-            in_progress: HashMap::new(),
-            dead_jobs: Vec::new(),
+            jobs: HashMap::new(),
+            waiting: BTreeMap::new(),
+            taken: BTreeSet::new(),
+            dead: BTreeSet::new(),
+            next_place: 0,
             next_id: 0,
             timeout,
             log_jurnal: None,
@@ -53,11 +64,10 @@ impl Queue {
         let events = load_events(path)?;
         let journal_len = events.len();
 
-        // journal is None here, so replay writes nothing
         let mut queue = Queue::new();
         for (index, event) in events.into_iter().enumerate() {
             queue
-                .replay(event)
+                .apply(event)
                 .map_err(|msg| invalid_data(format!("{path} line {}: {msg}", index + 1)))?;
         }
 
@@ -77,73 +87,86 @@ impl Queue {
         let mut events = vec![LogJobEvent::LastId(self.next_id)];
 
         // waiting jobs in queue order, used try ends with REQUEUE
-        for job in &self.jobs {
-            push_tries(&mut events, job);
+        for id in self.waiting.values() {
+            let job = &self.jobs[id];
+            push_tries(&mut events, *id, job);
             if job.tries > 0 {
-                events.push(LogJobEvent::Requeue(job.job_id));
+                events.push(LogJobEvent::Requeue(*id));
             }
         }
 
         // taken jobs, last TAKE keeps them in progress
-        let mut taken: Vec<&Job> = self.in_progress.values().collect();
-        taken.sort_by_key(|job| job.job_id);
-        for job in taken {
-            push_tries(&mut events, job);
+        for (_, id) in &self.taken {
+            push_tries(&mut events, *id, &self.jobs[id]);
         }
 
-        // dead jobs
-        for job in &self.dead_jobs {
-            push_tries(&mut events, job);
-            events.push(LogJobEvent::Dead(job.job_id));
+        for id in &self.dead {
+            push_tries(&mut events, *id, &self.jobs[id]);
+            events.push(LogJobEvent::Dead(*id));
         }
 
         events
     }
 
-    // repeats event in memory only, no clock, no logging
-    fn replay(&mut self, event: LogJobEvent) -> Result<(), String> {
+    // saves events first, then changes memory
+    fn change(&mut self, events: Vec<LogJobEvent>) -> io::Result<()> {
+        if let Some(lj) = &mut self.log_jurnal {
+            lj.write(&events)?;
+        }
+        for event in events {
+            self.apply(event).map_err(invalid_data)?;
+        }
+        Ok(())
+    }
+
+    // the only place where jobs change, for live commands and for replay,
+    // so a restart always gives the same state
+    fn apply(&mut self, event: LogJobEvent) -> Result<(), String> {
         match event {
             LogJobEvent::Add(id, payload) => {
-                self.jobs.push_back(Job {
-                    job_id: id,
-                    payload,
-                    tries: 0,
-                    taken_at: None,
-                });
+                if self.jobs.contains_key(&id) {
+                    return Err(format!("ADD {id}: job already exists"));
+                }
+                let state = self.last_place(id);
+                self.jobs.insert(
+                    id,
+                    Job {
+                        payload,
+                        tries: 0,
+                        state,
+                    },
+                );
                 self.next_id = self.next_id.max(id);
             }
             LogJobEvent::Take(id) => {
-                let job = self
-                    .jobs
-                    .iter()
-                    .position(|job| job.job_id == id)
-                    .and_then(|pos| self.jobs.remove(pos));
-                let mut job = job.ok_or(format!("TAKE {id}: no such waiting job"))?;
+                let job = match self.jobs.get_mut(&id) {
+                    Some(job) => job,
+                    None => return Err(format!("TAKE {id}: no such job")),
+                };
+                let State::Waiting(place) = job.state else {
+                    return Err(format!("TAKE {id}: job is not waiting"));
+                };
 
-                job.tries += 1;
                 // can't save Instant, so timeout starts again after restart
-                job.taken_at = Some(Instant::now());
-                self.in_progress.insert(id, job);
+                let now = Instant::now();
+                job.tries += 1;
+                job.state = State::Taken(now);
+                self.waiting.remove(&place);
+                self.taken.insert((now, id));
             }
             LogJobEvent::Confirm(id) => {
-                self.in_progress
-                    .remove(&id)
-                    .ok_or(format!("CONFIRM {id}: no such job in progress"))?;
+                self.end_try("CONFIRM", id)?;
+                self.jobs.remove(&id);
             }
             LogJobEvent::Requeue(id) => {
-                let mut job = self
-                    .in_progress
-                    .remove(&id)
-                    .ok_or(format!("REQUEUE {id}: no such job in progress"))?;
-                job.taken_at = None;
-                self.jobs.push_back(job);
+                self.end_try("REQUEUE", id)?;
+                let state = self.last_place(id);
+                self.set_state(id, state);
             }
             LogJobEvent::Dead(id) => {
-                let job = self
-                    .in_progress
-                    .remove(&id)
-                    .ok_or(format!("DEAD {id}: no such job in progress"))?;
-                self.dead_jobs.push(job);
+                self.end_try("DEAD", id)?;
+                self.dead.insert(id);
+                self.set_state(id, State::Dead);
             }
             LogJobEvent::LastId(id) => {
                 self.next_id = self.next_id.max(id);
@@ -153,21 +176,33 @@ impl Queue {
         Ok(())
     }
 
+    // puts id at the end of the queue
+    fn last_place(&mut self, id: u64) -> State {
+        let place = self.next_place;
+        self.next_place += 1;
+        self.waiting.insert(place, id);
+        State::Waiting(place)
+    }
+
+    fn end_try(&mut self, event: &str, id: u64) -> Result<(), String> {
+        match self.jobs.get(&id).map(|job| job.state) {
+            Some(State::Taken(taken_at)) => {
+                self.taken.remove(&(taken_at, id));
+                Ok(())
+            }
+            _ => Err(format!("{event} {id}: no such job in progress")),
+        }
+    }
+
+    fn set_state(&mut self, id: u64, state: State) {
+        if let Some(job) = self.jobs.get_mut(&id) {
+            job.state = state;
+        }
+    }
+
     pub fn add(&mut self, payload: String) -> io::Result<u64> {
         let job_id = self.next_id + 1;
-
-        if let Some(lj) = &mut self.log_jurnal {
-            lj.write(&LogJobEvent::Add(job_id, payload.clone()))?;
-        }
-
-        self.next_id = job_id;
-        self.jobs.push_back(Job {
-            job_id,
-            payload,
-            tries: 0,
-            taken_at: None,
-        });
-
+        self.change(vec![LogJobEvent::Add(job_id, payload)])?;
         Ok(job_id)
     }
 
@@ -180,104 +215,62 @@ impl Queue {
     pub fn take(&mut self) -> io::Result<Option<(u64, u32, String)>> {
         self.requeue_expired()?;
 
-        let job_id = match self.jobs.front() {
-            Some(job) => job.job_id,
-            None => return Ok(None),
+        let Some((_, &job_id)) = self.waiting.first_key_value() else {
+            return Ok(None);
         };
+        self.change(vec![LogJobEvent::Take(job_id)])?;
 
-        if let Some(lj) = &mut self.log_jurnal {
-            lj.write(&LogJobEvent::Take(job_id))?;
-        }
-
-        match self.jobs.pop_front() {
-            Some(mut job) => {
-                let job_payload = job.payload.clone();
-                job.tries += 1;
-                let try_no = job.tries;
-                job.taken_at = Some(Instant::now());
-                self.in_progress.insert(job_id, job);
-
-                Ok(Some((job_id, try_no, job_payload)))
-            }
-            None => Ok(None),
-        }
+        let job = &self.jobs[&job_id];
+        Ok(Some((job_id, job.tries, job.payload.clone())))
     }
 
     fn requeue_expired(&mut self) -> io::Result<()> {
-        let mut expired = Vec::new();
-
-        for (&id, job) in &self.in_progress {
-            if let Some(t) = job.taken_at
-                && t.elapsed() >= self.timeout
-            {
-                expired.push(id);
-            }
-        }
-        expired.sort();
-        for id in expired {
-            let tries = match self.in_progress.get(&id) {
-                Some(job) => job.tries,
-                None => continue,
-            };
-
-            let event = if tries >= MAX_RETRY_ATTEMPTS {
-                LogJobEvent::Dead(id)
-            } else {
-                LogJobEvent::Requeue(id)
-            };
-
-            if let Some(lj) = &mut self.log_jurnal {
-                lj.write(&event)?;
-            }
-
-            if let Some(job) = self.in_progress.remove(&id) {
-                if job.tries >= MAX_RETRY_ATTEMPTS {
-                    self.dead_jobs.push(job);
+        let expired: Vec<LogJobEvent> = self
+            .taken
+            .iter()
+            .take_while(|(taken_at, _)| taken_at.elapsed() >= self.timeout)
+            .map(|&(_, id)| {
+                if self.jobs[&id].tries >= MAX_RETRY_ATTEMPTS {
+                    LogJobEvent::Dead(id)
                 } else {
-                    self.jobs.push_back(job);
+                    LogJobEvent::Requeue(id)
                 }
-            }
-        }
+            })
+            .collect();
 
-        Ok(())
+        if expired.is_empty() {
+            return Ok(());
+        }
+        self.change(expired)
     }
 
     // id alone is not enough: slow worker must not confirm a job that other worker has now
     pub fn confirm(&mut self, job_id: u64, try_no: u32) -> io::Result<ConfirmResult> {
         self.requeue_expired()?;
 
-        // not this try in progress, nothing changed, nothing to log
-        let taken = self.in_progress.get(&job_id);
-        if taken.is_none_or(|job| job.tries != try_no) {
-            let tries = taken
-                .or_else(|| self.jobs.iter().find(|job| job.job_id == job_id))
-                .or_else(|| self.dead_jobs.iter().find(|job| job.job_id == job_id))
-                .map_or(0, |job| job.tries);
-
-            return Ok(if (1..=tries).contains(&try_no) {
-                ConfirmResult::Expired
-            } else {
-                ConfirmResult::NotFound
-            });
+        let Some(job) = self.jobs.get(&job_id) else {
+            return Ok(ConfirmResult::NotFound);
+        };
+        if !(1..=job.tries).contains(&try_no) {
+            return Ok(ConfirmResult::NotFound);
+        }
+        if try_no < job.tries || !matches!(job.state, State::Taken(_)) {
+            return Ok(ConfirmResult::Expired);
         }
 
-        if let Some(lj) = &mut self.log_jurnal {
-            lj.write(&LogJobEvent::Confirm(job_id))?;
-        }
-
-        self.in_progress.remove(&job_id);
+        self.change(vec![LogJobEvent::Confirm(job_id)])?;
         Ok(ConfirmResult::Confirmed)
     }
 }
 
 // ADD + TAKE for each try, REQUEUE between, so replay gives same tries
-fn push_tries(events: &mut Vec<LogJobEvent>, job: &Job) {
-    events.push(LogJobEvent::Add(job.job_id, job.payload.clone()));
+fn push_tries(events: &mut Vec<LogJobEvent>, id: u64, job: &Job) {
+    events.push(LogJobEvent::Add(id, job.payload.clone()));
     for i in 0..job.tries {
         if i > 0 {
-            events.push(LogJobEvent::Requeue(job.job_id));
+            events.push(LogJobEvent::Requeue(id));
         }
-        events.push(LogJobEvent::Take(job.job_id));
+        events.push(LogJobEvent::Take(id));
     }
 }
 
@@ -451,8 +444,8 @@ mod tests {
         }
 
         assert_eq!(q.take().unwrap(), None);
-        assert_eq!(q.dead_jobs.len(), 1);
-        assert_eq!(q.dead_jobs[0].job_id, 1);
+        assert_eq!(q.dead.len(), 1);
+        assert_eq!(q.dead.first(), Some(&1));
     }
 
     #[test]
@@ -526,7 +519,7 @@ mod tests {
         }
 
         assert_eq!(q.confirm(id, 1).unwrap(), ConfirmResult::Expired);
-        assert_eq!(q.dead_jobs.len(), 1);
+        assert_eq!(q.dead.len(), 1);
     }
 
     #[test]
@@ -681,7 +674,7 @@ mod tests {
 
         let mut q = restart(q, &path);
         assert_eq!(q.take().unwrap(), None);
-        assert_eq!(q.dead_jobs.len(), 1);
+        assert_eq!(q.dead.len(), 1);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -699,7 +692,7 @@ mod tests {
         let mut q = restart(q, &path);
         q.timeout = Duration::ZERO;
         assert_eq!(q.take().unwrap(), None);
-        assert_eq!(q.dead_jobs.len(), 1);
+        assert_eq!(q.dead.len(), 1);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -786,13 +779,13 @@ mod tests {
         let q = restart(q, &path);
         let compacted = "LAST_ID 5\nADD 4 a\nTAKE 4\nREQUEUE 4\nADD 5 b\nTAKE 5\n";
         assert_eq!(std::fs::read_to_string(&path).unwrap(), compacted);
-        assert_eq!(q.jobs[0].tries, 1);
+        assert_eq!(q.jobs[&4].tries, 1);
 
         // second start, same state from short journal
         let mut q = restart(q, &path);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), compacted);
         assert_eq!(q.take().unwrap(), Some((4, 2, "a".to_string())));
-        assert_eq!(q.in_progress[&4].tries, 2);
+        assert_eq!(q.jobs[&4].tries, 2);
         assert_eq!(q.confirm(5, 1).unwrap(), ConfirmResult::Confirmed);
         let _ = std::fs::remove_file(&path);
     }
@@ -816,8 +809,8 @@ mod tests {
             "LAST_ID 2\nADD 2 a\nTAKE 2\nREQUEUE 2\nTAKE 2\nREQUEUE 2\nTAKE 2\nDEAD 2\n"
         );
         assert_eq!(q.take().unwrap(), None);
-        assert_eq!(q.dead_jobs.len(), 1);
-        assert_eq!(q.dead_jobs[0].tries, 3);
+        assert_eq!(q.dead.len(), 1);
+        assert_eq!(q.jobs[&2].tries, 3);
         assert_eq!(q.confirm(2, 1).unwrap(), ConfirmResult::Expired);
         let _ = std::fs::remove_file(&path);
     }
@@ -845,5 +838,63 @@ mod tests {
         let err = Queue::open(&path).err().expect("must not start");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn same_id_twice_in_the_journal_stops_the_start() {
+        let path = temp_log("same-id");
+        std::fs::write(&path, "ADD 1 a\nADD 1 b\n").unwrap();
+
+        let err = Queue::open(&path).err().expect("must not start");
+        assert!(err.to_string().contains("line 2"), "got: {err}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn indexes_hold_only_live_jobs() {
+        let mut q = Queue::new();
+        for _ in 0..3 {
+            q.add("a".to_string()).unwrap();
+        }
+        q.take().unwrap();
+        q.take().unwrap();
+        q.confirm(1, 1).unwrap();
+        assert_eq!((q.jobs.len(), q.waiting.len(), q.taken.len()), (2, 1, 1));
+
+        q.confirm(2, 1).unwrap();
+        q.take().unwrap();
+        q.confirm(3, 1).unwrap();
+        assert_eq!((q.jobs.len(), q.waiting.len(), q.taken.len()), (0, 0, 0));
+    }
+
+    #[test]
+    fn taken_jobs_expire_in_the_order_they_were_taken() {
+        let mut q = Queue::with_timeout(SHORT);
+        q.add("a".to_string()).unwrap();
+        q.add("b".to_string()).unwrap();
+        q.take().unwrap();
+        wait_past_timeout();
+        q.take().unwrap(); // b, and a goes back behind it
+        q.take().unwrap(); // a again, now b is older
+        wait_past_timeout();
+
+        assert_eq!(q.take().unwrap(), Some((2, 2, "b".to_string())));
+        assert_eq!(q.take().unwrap(), Some((1, 3, "a".to_string())));
+    }
+
+    #[test]
+    fn many_expired_jobs_are_saved_with_one_sync() {
+        let disk = FakeDisk::default();
+        let mut q = queue_on(&disk);
+        for _ in 0..100 {
+            q.add("a".to_string()).unwrap();
+            q.take().unwrap();
+        }
+        disk.0.lock().unwrap().syncs = 0;
+        q.timeout = Duration::ZERO;
+
+        assert_eq!(q.confirm(1, 1).unwrap(), ConfirmResult::Expired);
+        assert_eq!(q.waiting.len(), 100);
+        assert_eq!(disk.0.lock().unwrap().syncs, 1);
     }
 }

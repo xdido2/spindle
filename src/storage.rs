@@ -52,30 +52,30 @@ impl LogJurnal {
         }
     }
 
-    pub fn write(&mut self, event: &LogJobEvent) -> io::Result<()> {
+    // all events go in one write and one sync, or none of them
+    pub fn write(&mut self, events: &[LogJobEvent]) -> io::Result<()> {
         if self.broken {
             return Err(io::Error::other("journal is broken"));
         }
 
-        // line + '\n' in one write, crash can cut only this line
-        let mut line = encode_event(event);
-        line.push('\n');
-        if let Err(e) = self.file.append(line.as_bytes()) {
-            // half of the line can be in the file, next line must not glue to it
+        // line + '\n' in one write, crash can cut only the last line
+        let text = encode_lines(events);
+        if let Err(e) = self.file.append(text.as_bytes()) {
+            // half of a line can be in the file, next line must not glue to it
             if self.file.cut(self.len).is_err() {
                 self.broken = true;
             }
             return Err(e);
         }
 
-        // wait till line is really on disk, not in OS cache (power cut safe)
+        // wait till text is really on disk, not in OS cache (power cut safe)
         if let Err(e) = self.file.sync() {
-            // nobody knows now if this line is on disk or not
+            // nobody knows now if it is on disk or not
             self.broken = true;
             return Err(e);
         }
 
-        self.len += line.len() as u64;
+        self.len += text.len() as u64;
         Ok(())
     }
 
@@ -120,11 +120,7 @@ pub fn load_events(path: &str) -> io::Result<Vec<LogJobEvent>> {
 
 // swaps journal with new events in one step, after crash u have old file or new, never half
 pub fn rewrite_journal(path: &str, events: &[LogJobEvent]) -> io::Result<()> {
-    let mut text = String::new();
-    for event in events {
-        text.push_str(&encode_event(event));
-        text.push('\n');
-    }
+    let text = encode_lines(events);
 
     // write new journal to tmp file and push it to disk
     let tmp_path = format!("{path}.tmp");
@@ -159,6 +155,15 @@ pub enum LogJobEvent {
     Requeue(u64),
     Dead(u64),
     LastId(u64), // last given id, so ids don't start from 1 after rewrite
+}
+
+fn encode_lines(events: &[LogJobEvent]) -> String {
+    let mut text = String::new();
+    for event in events {
+        text.push_str(&encode_event(event));
+        text.push('\n');
+    }
+    text
 }
 
 pub fn encode_event(event: &LogJobEvent) -> String {
@@ -213,6 +218,7 @@ pub mod fake_disk {
         pub room: Option<usize>, // free bytes left, None = endless
         pub sync_fails: bool,
         pub cut_fails: bool,
+        pub syncs: usize,
     }
 
     #[derive(Clone, Default)]
@@ -239,7 +245,9 @@ pub mod fake_disk {
         }
 
         fn sync(&mut self) -> io::Result<()> {
-            if self.0.lock().unwrap().sync_fails {
+            let mut disk = self.0.lock().unwrap();
+            disk.syncs += 1;
+            if disk.sync_fails {
                 return Err(io::Error::other("sync failed"));
             }
             Ok(())
@@ -266,11 +274,11 @@ mod tests {
         let disk = FakeDisk::default();
         let mut journal = LogJurnal::with_disk(Box::new(disk.clone()), 0);
         journal
-            .write(&LogJobEvent::Add(1, "a".to_string()))
+            .write(&[LogJobEvent::Add(1, "a".to_string())])
             .unwrap();
 
         disk.0.lock().unwrap().room = Some(5);
-        let big = LogJobEvent::Add(2, "bbbbbbbb".to_string());
+        let big = [LogJobEvent::Add(2, "bbbbbbbb".to_string())];
         assert_eq!(
             journal.write(&big).unwrap_err().kind(),
             io::ErrorKind::StorageFull
@@ -280,7 +288,7 @@ mod tests {
 
         disk.0.lock().unwrap().room = None;
         journal
-            .write(&LogJobEvent::Add(2, "c".to_string()))
+            .write(&[LogJobEvent::Add(2, "c".to_string())])
             .unwrap();
         assert_eq!(disk.text(), "ADD 1 a\nADD 2 c\n");
     }
@@ -292,12 +300,12 @@ mod tests {
         disk.0.lock().unwrap().room = Some(3);
         disk.0.lock().unwrap().cut_fails = true;
 
-        assert!(journal.write(&LogJobEvent::Take(1)).is_err());
+        assert!(journal.write(&[LogJobEvent::Take(1)]).is_err());
         assert!(journal.is_broken());
 
         // disk is fine again, but nothing can be glued to the torn line
         disk.0.lock().unwrap().room = None;
-        assert!(journal.write(&LogJobEvent::Take(1)).is_err());
+        assert!(journal.write(&[LogJobEvent::Take(1)]).is_err());
         assert_eq!(disk.text(), "TAK");
     }
 
@@ -307,7 +315,7 @@ mod tests {
         let mut journal = LogJurnal::with_disk(Box::new(disk.clone()), 0);
         disk.0.lock().unwrap().sync_fails = true;
 
-        assert!(journal.write(&LogJobEvent::Take(1)).is_err());
+        assert!(journal.write(&[LogJobEvent::Take(1)]).is_err());
         assert!(journal.is_broken());
     }
 
