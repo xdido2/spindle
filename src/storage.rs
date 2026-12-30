@@ -1,6 +1,7 @@
 use std::{
-    fs::{self, File, OpenOptions, TryLockError},
+    fs::{self, File, Metadata, OpenOptions, Permissions, TryLockError},
     io::{self, BufWriter, Write},
+    os::unix::fs::MetadataExt,
     path::Path,
 };
 
@@ -11,6 +12,9 @@ pub trait Disk: Send {
     fn append(&mut self, bytes: &[u8]) -> io::Result<()>;
     fn sync(&mut self) -> io::Result<()>;
     fn cut(&mut self, len: u64) -> io::Result<()>;
+    // length of the file at path, None = it is not this file anymore
+    fn len_at(&self, path: &str) -> io::Result<Option<u64>>;
+    fn permissions(&self) -> io::Result<Permissions>;
 }
 
 impl Disk for File {
@@ -24,6 +28,26 @@ impl Disk for File {
 
     fn cut(&mut self, len: u64) -> io::Result<()> {
         self.set_len(len)
+    }
+
+    fn len_at(&self, path: &str) -> io::Result<Option<u64>> {
+        Ok(find_at(self, path)?.map(|found| found.len()))
+    }
+
+    fn permissions(&self) -> io::Result<Permissions> {
+        Ok(self.metadata()?.permissions())
+    }
+}
+
+// open file lives on after its name is deleted, so writes to it prove nothing.
+// None = name is free or belongs to other file
+fn find_at(file: &File, path: &str) -> io::Result<Option<Metadata>> {
+    let ours = file.metadata()?;
+    match fs::metadata(path) {
+        Ok(found) if (found.dev(), found.ino()) == (ours.dev(), ours.ino()) => Ok(Some(found)),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -85,6 +109,16 @@ impl LogJurnal {
         self.len
     }
 
+    // false = somebody deleted, replaced, cut or edited the file.
+    // Edit that keeps the length is not seen
+    pub fn is_whole(&self, path: &str) -> io::Result<bool> {
+        Ok(self.file.len_at(path)? == Some(self.len))
+    }
+
+    pub fn permissions(&self) -> io::Result<Permissions> {
+        self.file.permissions()
+    }
+
     // true = file and memory can differ, only a restart (replay) fixes it
     pub fn is_broken(&self) -> bool {
         self.broken
@@ -97,13 +131,22 @@ pub fn lock_journal(path: &str) -> io::Result<File> {
     let file = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(format!("{path}.lock"))?;
+        .open(lock_path(path))?;
 
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => Err(io::Error::other("other server already uses it")),
         Err(TryLockError::Error(e)) => Err(e),
     }
+}
+
+// lock on a deleted file stops nobody
+pub fn is_locked_by(lock: &File, path: &str) -> io::Result<bool> {
+    Ok(find_at(lock, &lock_path(path))?.is_some())
+}
+
+fn lock_path(path: &str) -> String {
+    format!("{path}.lock")
 }
 
 // reads all events from journal, oldest first
@@ -143,11 +186,12 @@ pub fn load_events(path: &str) -> io::Result<Vec<LogJobEvent>> {
 // Err = old journal is still in place and can be used
 pub fn rewrite_journal(
     path: &str,
+    permissions: Permissions,
     events: impl Iterator<Item = LogJobEvent>,
 ) -> io::Result<LogJurnal> {
     let tmp_path = format!("{path}.tmp");
 
-    let written = write_new_journal(path, &tmp_path, events).and_then(|journal| {
+    let written = write_new_journal(&tmp_path, permissions, events).and_then(|journal| {
         // rename is atomic, name points to old or new file.
         // Nothing can return Err after it: old file has no name anymore
         fs::rename(&tmp_path, path)?;
@@ -171,10 +215,54 @@ pub fn rewrite_journal(
     Ok(journal)
 }
 
+// puts a new journal in place of the one that somebody deleted or changed.
+// Their file is not erased, it gets other name, and this name is returned too
+pub fn restore_journal(
+    path: &str,
+    permissions: Permissions,
+    events: impl Iterator<Item = LogJobEvent>,
+) -> io::Result<(LogJurnal, Option<String>)> {
+    let aside = set_aside(path)?;
+    match rewrite_journal(path, permissions, events) {
+        Ok(journal) => Ok((journal, aside)),
+        Err(e) => {
+            // file is still in its place, next attempt must not add one more name
+            if let Some(name) = aside {
+                let _ = fs::remove_file(name);
+            }
+            Err(e)
+        }
+    }
+}
+
+// second name for the file, so rename over the first one doesn't erase it.
+// There is no moment without a file at path. None = nothing to keep
+fn set_aside(path: &str) -> io::Result<Option<String>> {
+    match fs::metadata(path) {
+        Ok(found) if found.len() == 0 => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+
+    let mut name = format!("{path}.damaged");
+    let mut number = 1;
+    loop {
+        match fs::hard_link(path, &name) {
+            Ok(()) => return Ok(Some(name)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                number += 1;
+                name = format!("{path}.damaged.{number}");
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 // writes events to the tmp file and pushes it to disk
 fn write_new_journal(
-    path: &str,
     tmp_path: &str,
+    permissions: Permissions,
     events: impl Iterator<Item = LogJobEvent>,
 ) -> io::Result<LogJurnal> {
     // can stay here after a crash
@@ -186,7 +274,7 @@ fn write_new_journal(
         .create_new(true)
         .append(true)
         .open(tmp_path)?;
-    file.set_permissions(fs::metadata(path)?.permissions())?;
+    file.set_permissions(permissions)?;
 
     let mut writer = BufWriter::new(&file);
     for event in events {
@@ -337,6 +425,14 @@ pub mod fake_disk {
             disk.bytes.truncate(len as usize);
             Ok(())
         }
+
+        fn len_at(&self, _path: &str) -> io::Result<Option<u64>> {
+            Ok(Some(self.0.lock().unwrap().bytes.len() as u64))
+        }
+
+        fn permissions(&self) -> io::Result<Permissions> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
     }
 }
 
@@ -463,7 +559,9 @@ mod tests {
             .into_owned();
         fs::write(&path, "ADD 1 a\nTAKE 1\nCONFIRM 1\n").unwrap();
 
-        let mut journal = rewrite_journal(&path, [LogJobEvent::LastId(1)].into_iter()).unwrap();
+        let permissions = fs::metadata(&path).unwrap().permissions();
+        let events = [LogJobEvent::LastId(1)].into_iter();
+        let mut journal = rewrite_journal(&path, permissions, events).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "LAST_ID 1\n");
         assert_eq!(journal.size(), 10);
 
@@ -474,6 +572,92 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "LAST_ID 1\nADD 2 b\n");
         assert!(!Path::new(&format!("{path}.tmp")).exists());
         let _ = fs::remove_file(&path);
+    }
+
+    fn temp_dir(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("spindle-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn journal_sees_that_its_file_is_deleted_or_changed() {
+        let dir = temp_dir("whole");
+        let path = format!("{dir}/queue.log");
+        let damages: [fn(&str); 5] = [
+            |path| fs::remove_file(path).unwrap(),
+            |path| fs::rename(path, format!("{path}.1")).unwrap(),
+            |path| fs::write(path, "").unwrap(),
+            |path| fs::write(path, "ADD 1 a\nTAKE 1\n").unwrap(),
+            // same length, but other file
+            |path| {
+                fs::write(format!("{path}.new"), "ADD 1 b\n").unwrap();
+                fs::rename(format!("{path}.new"), path).unwrap();
+            },
+        ];
+
+        for (n, damage) in damages.iter().enumerate() {
+            let _ = fs::remove_file(&path);
+            let mut journal = LogJurnal::open(&path).unwrap();
+            journal
+                .write(&[LogJobEvent::Add(1, "a".to_string())])
+                .unwrap();
+            assert!(journal.is_whole(&path).unwrap(), "damage {n}");
+
+            damage(&path);
+            assert!(!journal.is_whole(&path).unwrap(), "damage {n}");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restore_keeps_the_other_file_under_a_new_name() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("restore");
+        let path = format!("{dir}/queue.log");
+        let restore = || {
+            let events = [LogJobEvent::LastId(1)].into_iter();
+            let (_, aside) = restore_journal(&path, Permissions::from_mode(0o600), events).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), "LAST_ID 1\n");
+            aside
+        };
+
+        // nothing to keep: no file, then an empty one
+        assert_eq!(restore(), None);
+        fs::write(&path, "").unwrap();
+        assert_eq!(restore(), None);
+
+        fs::write(&path, "first").unwrap();
+        assert_eq!(restore(), Some(format!("{path}.damaged")));
+        fs::write(&path, "second").unwrap();
+        assert_eq!(restore(), Some(format!("{path}.damaged.2")));
+
+        let kept = |name: &str| fs::read_to_string(format!("{path}.{name}")).unwrap();
+        assert_eq!(kept("damaged"), "first");
+        assert_eq!(kept("damaged.2"), "second");
+
+        // texts of jobs don't become readable for everyone
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_restore_leaves_everything_as_it_was() {
+        let dir = temp_dir("restore-fails");
+        let path = format!("{dir}/queue.log");
+        fs::write(&path, "other").unwrap();
+        let permissions = fs::metadata(&path).unwrap().permissions();
+        // folder with this name can't be replaced by a file
+        fs::create_dir(format!("{path}.tmp")).unwrap();
+
+        let events = [LogJobEvent::LastId(1)].into_iter();
+        assert!(restore_journal(&path, permissions, events).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "other");
+        assert!(!Path::new(&format!("{path}.damaged")).exists());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -617,7 +801,8 @@ mod tests {
         fs::write(&path, "ADD 1 a\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
 
-        rewrite_journal(&path, [LogJobEvent::LastId(1)].into_iter()).unwrap();
+        let permissions = fs::metadata(&path).unwrap().permissions();
+        rewrite_journal(&path, permissions, [LogJobEvent::LastId(1)].into_iter()).unwrap();
 
         let mode = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);

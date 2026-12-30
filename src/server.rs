@@ -22,6 +22,9 @@ use crate::{
 // client that doesn't read its replies is dropped after this
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
+// journal deleted by someone comes back after this, even if clients are silent
+const JOURNAL_CHECK_PAUSE: Duration = Duration::from_secs(1);
+
 // time to say AUTH, strangers must not hold places for long
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -44,6 +47,11 @@ impl Server {
     pub fn run(self, listener: &TcpListener) {
         let server = Arc::new(self);
 
+        let watcher = Arc::clone(&server);
+        if let Err(e) = thread::Builder::new().spawn(move || watcher.watch_journal()) {
+            stop(&format!("cannot start a thread for the journal: {e}"));
+        }
+
         for stream in listener.incoming() {
             match stream {
                 Ok(stream) => start_client(&server, stream),
@@ -54,6 +62,29 @@ impl Server {
                     thread::sleep(Duration::from_millis(100));
                 }
             }
+        }
+    }
+
+    fn watch_journal(&self) {
+        let mut last_problem = String::new();
+        loop {
+            thread::sleep(JOURNAL_CHECK_PAUSE);
+
+            let mut queue = self.lock_queue();
+            let problem = match queue.check_journal() {
+                Ok(()) => String::new(),
+                Err(e) => format!("journal cannot be saved: {e}"),
+            };
+            if queue.is_broken() {
+                stop("journal is broken");
+            }
+            drop(queue);
+
+            // same problem every second is one line in the log
+            if !problem.is_empty() && problem != last_problem {
+                log(&problem);
+            }
+            last_problem = problem;
         }
     }
 

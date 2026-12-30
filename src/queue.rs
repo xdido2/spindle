@@ -8,7 +8,10 @@ use std::{
 
 use crate::{
     logging::log,
-    storage::{LogJobEvent, LogJurnal, invalid_data, load_events, lock_journal, rewrite_journal},
+    storage::{
+        LogJobEvent, LogJurnal, invalid_data, is_locked_by, load_events, lock_journal,
+        restore_journal, rewrite_journal,
+    },
 };
 
 // smaller journal is never rewritten while server works
@@ -55,8 +58,8 @@ pub struct Queue {
     rules: Rules,
     log_jurnal: Option<LogJurnal>, // None in tests, only memory
     path: String,
-    compact_at: u64,     // size of the journal in bytes
-    _lock: Option<File>, // held till the queue is dropped
+    compact_at: u64,    // size of the journal in bytes
+    lock: Option<File>, // held till the queue is dropped
 }
 
 #[derive(Debug, PartialEq)]
@@ -87,7 +90,7 @@ impl Queue {
             log_jurnal: None,
             path: String::new(),
             compact_at: u64::MAX,
-            _lock: None,
+            lock: None,
         }
     }
 
@@ -114,14 +117,12 @@ impl Queue {
         }
 
         queue.path = path.to_string();
-        queue._lock = Some(lock);
+        queue.lock = Some(lock);
+        queue.use_journal(LogJurnal::open(path)?);
 
         // old history not needed, if state is shorter than journal, rewrite it
         if queue.snapshot().count() < journal_len {
             queue.compact();
-        }
-        if queue.log_jurnal.is_none() {
-            queue.use_journal(LogJurnal::open(path)?);
         }
         if queue.is_broken() {
             return Err(io::Error::other("cannot save the new journal"));
@@ -143,7 +144,14 @@ impl Queue {
 
     // if it fails, old journal goes on
     fn compact(&mut self) {
-        match rewrite_journal(&self.path, self.snapshot()) {
+        let Some(old) = &self.log_jurnal else {
+            return;
+        };
+        let written = old
+            .permissions()
+            .and_then(|permissions| rewrite_journal(&self.path, permissions, self.snapshot()));
+
+        match written {
             Ok(journal) => self.use_journal(journal),
             Err(e) => {
                 log(&format!("journal {} is not compacted: {e}", self.path));
@@ -158,8 +166,40 @@ impl Queue {
         self.log_jurnal = Some(journal);
     }
 
+    // file on disk can be deleted or edited while server works, but memory has every job:
+    // puts a full journal back. Err = it can't, so nothing can be saved now
+    pub fn check_journal(&mut self) -> io::Result<()> {
+        let Some(journal) = &self.log_jurnal else {
+            return Ok(());
+        };
+
+        // first the lock: without it the file can belong to other server already
+        if let Some(lock) = &self.lock
+            && !is_locked_by(lock, &self.path)?
+        {
+            self.lock = Some(lock_journal(&self.path)?);
+        }
+        if journal.is_whole(&self.path)? {
+            return Ok(());
+        }
+
+        let permissions = journal.permissions()?;
+        let (journal, aside) = restore_journal(&self.path, permissions, self.snapshot())?;
+        self.use_journal(journal);
+
+        let kept = aside.map_or(String::new(), |name| format!(", that file is now {name}"));
+        log(&format!(
+            "journal {} was deleted or changed by someone{kept}. Jobs saved again from memory: {}",
+            self.path,
+            self.jobs.len()
+        ));
+        Ok(())
+    }
+
     // saves events first, then changes memory
     fn change(&mut self, events: Vec<LogJobEvent>) -> io::Result<()> {
+        self.check_journal()
+            .map_err(|e| io::Error::new(e.kind(), format!("journal {}: {e}", self.path)))?;
         if let Some(lj) = &mut self.log_jurnal {
             lj.write(&events)?;
         }
@@ -1127,6 +1167,104 @@ mod tests {
     }
 
     #[test]
+    fn journal_deleted_or_changed_while_the_queue_works_loses_nothing() {
+        let damages: [fn(&str); 4] = [
+            |path| std::fs::remove_file(path).unwrap(),
+            |path| std::fs::write(path, "").unwrap(),
+            |path| std::fs::write(path, "NONSENSE\n").unwrap(),
+            // lock is gone too
+            |path| {
+                std::fs::remove_file(path).unwrap();
+                std::fs::remove_file(format!("{path}.lock")).unwrap();
+            },
+        ];
+
+        for (n, damage) in damages.iter().enumerate() {
+            let path = temp_log("damaged");
+            let mut q = Queue::open(&path, Rules::default()).unwrap();
+            // 1 is set aside, 2 is on its second try, 3 is waiting, 4 is done
+            for payload in ["a", "b", "c", "d"] {
+                q.add(payload.to_string()).unwrap();
+            }
+            for event in [
+                LogJobEvent::Take(1),
+                LogJobEvent::Dead(1),
+                LogJobEvent::Take(2),
+                LogJobEvent::Requeue(2),
+                LogJobEvent::Take(2),
+                LogJobEvent::Take(4),
+                LogJobEvent::Confirm(4),
+            ] {
+                q.change(vec![event]).unwrap();
+            }
+
+            damage(&path);
+            assert_eq!(q.add("e".to_string()).unwrap(), 5);
+
+            let before = state(&q);
+            // LAST_ID, 3 lines of job 1, 4 of job 2, ADD of 3 and 5
+            assert_eq!(before.len(), 10);
+            let mut q = restart(q, &path);
+            assert_eq!(state(&q), before, "damage {n}");
+            assert_eq!(q.confirm(2, 2).unwrap(), ConfirmResult::Confirmed);
+            clean(&path);
+        }
+    }
+
+    #[test]
+    fn deleted_journal_comes_back_without_any_command() {
+        let path = temp_log("comes-back");
+        let mut q = Queue::open(&path, Rules::default()).unwrap();
+        q.add("a".to_string()).unwrap();
+
+        std::fs::remove_file(&path).unwrap();
+        q.check_journal().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "LAST_ID 1\nADD 1 a\n"
+        );
+        clean(&path);
+    }
+
+    #[test]
+    fn nothing_is_accepted_while_the_journal_cannot_be_saved() {
+        let path = temp_log("no-folder");
+        let mut q = Queue::open(&path, Rules::default()).unwrap();
+        q.add("a".to_string()).unwrap();
+
+        clean(&path);
+        assert!(q.add("lost".to_string()).is_err());
+        assert!(q.take().is_err());
+        assert!(q.check_journal().is_err());
+        assert!(!q.is_broken());
+
+        // folder is back, and nothing is forgotten
+        std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
+        assert_eq!(q.add("b".to_string()).unwrap(), 2);
+        let before = state(&q);
+        let mut q = restart(q, &path);
+        assert_eq!(state(&q), before);
+        assert_eq!(q.take().unwrap(), Some((1, 1, "a".to_string())));
+        clean(&path);
+    }
+
+    #[test]
+    fn two_servers_never_write_the_same_journal_even_if_the_lock_is_deleted() {
+        let path = temp_log("lock-deleted");
+        let mut first = Queue::open(&path, Rules::default()).unwrap();
+        first.add("a".to_string()).unwrap();
+
+        std::fs::remove_file(format!("{path}.lock")).unwrap();
+        let mut second = Queue::open(&path, Rules::default()).unwrap();
+        second.add("b".to_string()).unwrap();
+
+        let err = first.add("c".to_string()).unwrap_err();
+        assert!(err.to_string().contains("other server"), "got: {err}");
+        assert_eq!(state(&restart(second, &path)).len(), 3);
+        clean(&path);
+    }
+
+    #[test]
     fn restart_gives_the_same_state_after_any_commands() {
         let path = temp_log("random");
         let mut q = Queue::open(&path, Rules::default()).unwrap();
@@ -1162,6 +1300,12 @@ mod tests {
             if random(50) == 0 {
                 q.compact_at = 0;
             }
+            match random(100) {
+                0 => std::fs::remove_file(&path).unwrap(),
+                1 => std::fs::write(&path, "").unwrap(),
+                _ => {}
+            }
+            q.check_journal().unwrap();
             if random(100) == 0 {
                 let before = state(&q);
                 q = restart(q, &path);

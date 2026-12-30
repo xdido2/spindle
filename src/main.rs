@@ -1,4 +1,4 @@
-use std::net::TcpListener;
+use std::{io, net::TcpListener};
 
 use config::Config;
 use logging::log;
@@ -40,7 +40,7 @@ fn run() -> Result<(), String> {
     let config = Config::from_env()?;
 
     let queue = Queue::open(&config.journal, config.rules.clone())
-        .map_err(|e| format!("journal {}: {e}", config.journal))?;
+        .map_err(|e| format!("journal {}: {e}{}", config.journal, advice(&e)))?;
 
     let listener =
         TcpListener::bind(&config.addr).map_err(|e| format!("address {}: {e}", config.addr))?;
@@ -52,4 +52,15 @@ fn run() -> Result<(), String> {
 
     Server::new(config, queue).run(&listener);
     Ok(())
+}
+
+// skipping a bad line would silently lose jobs, so a person decides
+fn advice(e: &io::Error) -> &'static str {
+    match e.kind() {
+        io::ErrorKind::InvalidData => {
+            "\nThe file is damaged or was changed by someone. Put back a good copy of it, \
+             or move it away to start with an empty queue"
+        }
+        _ => "",
+    }
 }

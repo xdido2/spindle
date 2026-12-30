@@ -230,7 +230,8 @@ On start the server repeats the events:
 - taken jobs stay taken with the same try number, and their time starts again;
 - a last line without `\n` is a write that was cut off: it is dropped;
 - a broken line anywhere else stops the server with a message that names the
-  line.
+  line. It is never skipped: put back a good copy of the file, or move it away
+  to start with an empty queue.
 
 If a write fails halfway, the file is cut back to the last whole line. If even
 that fails, or the disk does not confirm the write, the server stops without a
@@ -245,8 +246,17 @@ about 0.6 seconds for 85 MB of live jobs on a MacBook.
 `queue.log.lock` keeps a second server away from the same journal. The file
 stays after a stop, that is normal.
 
-Stop the server and delete `queue.log` to start with an empty queue. Ids start
-from 1 again then.
+Before every write and once a second the server checks that `queue.log` is still
+its own file with the right length. If somebody deleted, replaced, emptied or
+edited it, the server writes the full journal again from memory and says so in
+the log. A file that was in its place is not erased, it becomes
+`queue.log.damaged` (then `.damaged.2` and so on). If the journal cannot be
+written, every change gets `Err:`. Two things are not covered: an edit that keeps
+the length, and a server killed within that second.
+
+So a file deleted under a working server comes back. To start with an empty
+queue, stop the server first, then delete `queue.log`. Ids start from 1 again
+then.
 
 ## Limits
 
@@ -257,6 +267,7 @@ from 1 again then.
   `CONFIRM`), so 70 to 100 jobs a second. More clients don't make it faster.
   Measure it on your own server.
 - One machine, no replication.
+- Linux and macOS only.
 
 ## How it works
 

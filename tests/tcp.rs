@@ -261,6 +261,46 @@ fn state_survives_a_killed_server() {
     assert_eq!(client.request("ADD d"), "OK 4");
 }
 
+// somebody cleans the file in an editor, jobs move on, then the server is restarted
+#[test]
+fn journal_emptied_under_a_working_server_loses_nothing() {
+    let server = Server::start_with(&[("SPINDLE_TIMEOUT_SECS", "1")]);
+    let mut client = server.connect();
+    assert_eq!(client.request("ADD a"), "OK 1");
+    assert_eq!(client.request("ADD b"), "OK 2");
+    assert_eq!(client.request("TAKE"), "OK 1 1 a");
+
+    fs::write(server.dir.join("queue.log"), "").unwrap();
+    thread::sleep(Duration::from_millis(1100));
+    // 1 expired, so its return to the queue is written first
+    assert_eq!(client.request("TAKE"), "OK 2 1 b");
+    assert_eq!(client.request("ADD c"), "OK 3");
+    assert!(server.logs().contains("deleted or changed"));
+
+    let server = Server::start_in(server.crash(), &[]);
+    let mut client = server.connect();
+    assert_eq!(client.request("CONFIRM 2 1"), "OK");
+    assert_eq!(client.request("TAKE"), "OK 1 2 a");
+    assert_eq!(client.request("TAKE"), "OK 3 1 c");
+}
+
+#[test]
+fn deleted_journal_comes_back_while_clients_are_silent() {
+    let server = Server::start();
+    assert_eq!(server.connect().request("ADD a"), "OK 1");
+
+    let journal = server.dir.join("queue.log");
+    fs::remove_file(&journal).unwrap();
+    let back = (0..50).any(|_| {
+        thread::sleep(Duration::from_millis(100));
+        journal.exists()
+    });
+    assert!(back, "logs: {}", server.logs());
+
+    let server = Server::start_in(server.crash(), &[]);
+    assert_eq!(server.connect().request("TAKE"), "OK 1 1 a");
+}
+
 #[test]
 fn settings_come_from_the_environment() {
     let server = Server::start_with(&[
@@ -293,6 +333,11 @@ fn bad_start_says_why_and_exits_with_1() {
         (&dir, ("SPINDLE_MAX_TRIES", "many"), "SPINDLE_MAX_TRIES"),
         (&dir, ("SPINDLE_ADDR", running.addr.as_str()), "address"),
         (&dir, ("SPINDLE_JOURNAL", "broken.log"), "line 1"),
+        (
+            &dir,
+            ("SPINDLE_JOURNAL", "broken.log"),
+            "Put back a good copy",
+        ),
         (&running.dir, ("SPINDLE_VERBOSE", "0"), "other server"),
     ];
     for (dir, var, expected) in cases {
