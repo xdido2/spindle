@@ -1,0 +1,40 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  RUST: "1.100"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install $RUST --profile minimal --component clippy,rustfmt
+      - run: rustup default $RUST
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  oldest-rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install 1.89 --profile minimal
+      - run: cargo +1.89 check --locked
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t spindle .
+      - run: docker run -d --name spindle spindle
+      - run: sleep 2 && docker exec spindle sh -c 'echo PING | nc -w 2 127.0.0.1 8084' | grep PONG

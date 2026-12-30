@@ -1,6 +1,7 @@
 target
 .git
+.github
 lab
 docs
 tests
-queue.log
+queue.log*
