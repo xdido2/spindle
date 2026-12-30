@@ -1,0 +1,186 @@
+use std::{
+    io::{self, BufReader, Write},
+    net::{TcpListener, TcpStream},
+    process,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+
+use crate::{
+    commands::{Command, QueueCommands, parse_command},
+    config::Config,
+    handlers::run_command,
+    logging::log,
+    queue::Queue,
+    reader::{Line, read_line},
+};
+
+// client that doesn't read its replies is dropped after this
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub struct Server {
+    config: Config,
+    queue: Mutex<Queue>,
+    clients: AtomicUsize,
+}
+
+impl Server {
+    pub fn new(config: Config, queue: Queue) -> Server {
+        Server {
+            config,
+            queue: Mutex::new(queue),
+            clients: AtomicUsize::new(0),
+        }
+    }
+
+    // one thread for one client, they meet only at the queue lock
+    pub fn run(self, listener: &TcpListener) {
+        let server = Arc::new(self);
+
+        for stream in listener.incoming() {
+            match stream {
+                Ok(stream) => start_client(&server, stream),
+                // bad accept shouldn't kill the server
+                Err(e) => {
+                    log(&format!("accept failed: {e}"));
+                    // no free sockets: without a pause this loop eats the CPU
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    }
+
+    fn talk(&self, stream: &TcpStream, peer: &str) -> io::Result<()> {
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(self.config.idle))?;
+
+        // writer can borrow the same socket at once.
+        let mut reader = BufReader::new(stream);
+        let mut writer = stream;
+
+        while let Some(line) = read_line(&mut reader, self.config.max_line)? {
+            let mut reply = match line {
+                Line::Text(line) => self.answer(&line, peer),
+                Line::TooLong => {
+                    format!("Err: line is longer than {} bytes", self.config.max_line)
+                }
+                Line::NotUtf8 => "Err: line is not valid UTF-8".to_string(),
+            };
+
+            // '\n' at the end, so client knows where reply ends
+            reply.push('\n');
+            writer.write_all(reply.as_bytes())?;
+        }
+
+        Ok(())
+    }
+
+    fn answer(&self, line: &str, peer: &str) -> String {
+        let command = match parse_command(line) {
+            Ok(command) => command,
+            Err(msg) => return format!("Err: {msg}"),
+        };
+        let name = command.to_string();
+
+        let reply = match command {
+            // no lock here, so PING works while disk is slow
+            Command::Ping => "PONG".to_string(),
+            Command::Queue(command) => self.run_on_queue(command).unwrap_or_else(|msg| {
+                log(&msg);
+                format!("Err: {msg}")
+            }),
+        };
+
+        if self.config.verbose {
+            log(&format!("[{peer}] {name} -> {}", without_payload(&reply)));
+        }
+        reply
+    }
+
+    fn run_on_queue(&self, command: QueueCommands) -> Result<String, String> {
+        let mut queue = self.lock_queue();
+        let result = run_command(command, &mut queue);
+
+        // no reply here: change can be on disk or not, restart reads the truth
+        if queue.is_broken() {
+            stop(&format!("journal is broken, {result:?}"));
+        }
+        result
+    }
+
+    fn lock_queue(&self) -> MutexGuard<'_, Queue> {
+        match self.queue.lock() {
+            Ok(queue) => queue,
+            // some thread panicked in the middle of a change
+            Err(_) => stop("queue state is unknown"),
+        }
+    }
+}
+
+// queue in memory can't be trusted, but the journal can: next start replays it
+fn stop(why: &str) -> ! {
+    log(&format!("stopping: {why}"));
+    process::exit(1);
+}
+
+fn start_client(server: &Arc<Server>, stream: TcpStream) {
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+
+    let Some(seat) = Seat::take(server) else {
+        let _ = (&stream).write_all(b"Err: too many clients\n");
+        return;
+    };
+
+    let client = thread::Builder::new().spawn(move || {
+        let peer = match stream.peer_addr() {
+            Ok(addr) => addr.to_string(),
+            Err(_) => "unknown".to_string(),
+        };
+        let result = seat.server.talk(&stream, &peer);
+
+        // broken or silent connection, drop only this client
+        if let Err(e) = result
+            && seat.server.config.verbose
+        {
+            log(&format!("[{peer}] dropped: {e}"));
+        }
+    });
+
+    if let Err(e) = client {
+        log(&format!("cannot start a thread for a client: {e}"));
+    }
+}
+
+// place of one client, free again on drop, even if its thread panics
+struct Seat {
+    server: Arc<Server>,
+}
+
+impl Seat {
+    fn take(server: &Arc<Server>) -> Option<Seat> {
+        // only the accept loop takes seats, so nobody comes between check and add
+        if server.clients.load(Ordering::SeqCst) >= server.config.max_clients {
+            return None;
+        }
+        server.clients.fetch_add(1, Ordering::SeqCst);
+        Some(Seat {
+            server: Arc::clone(server),
+        })
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        self.server.clients.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+// payload can be private and never goes to logs, it is always after 3 words
+fn without_payload(reply: &str) -> String {
+    let words: Vec<&str> = reply.split(' ').take(3).collect();
+    words.join(" ")
+}

@@ -1,14 +1,31 @@
-use std::str::FromStr;
+use std::{fmt, str::FromStr};
+
+pub enum Command {
+    Ping,
+    Queue(QueueCommands),
+}
 
 pub enum QueueCommands {
-    Ping,
-
     Add(String),
     Take,
     Confirm(u64, u32), // job id and number of the try, both come from TAKE
 }
 
-pub fn parse_command(raw_cmd: &str) -> Result<QueueCommands, String> {
+// for logs, so no payload here
+impl fmt::Display for Command {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Command::Ping => write!(f, "PING"),
+            Command::Queue(command) => match command {
+                QueueCommands::Add(payload) => write!(f, "ADD ({} bytes)", payload.len()),
+                QueueCommands::Take => write!(f, "TAKE"),
+                QueueCommands::Confirm(id, try_no) => write!(f, "CONFIRM {id} {try_no}"),
+            },
+        }
+    }
+}
+
+pub fn parse_command(raw_cmd: &str) -> Result<Command, String> {
     let trimmed = raw_cmd.trim();
 
     let (cmd, arg) = trimmed.split_once(" ").unwrap_or((trimmed, ""));
@@ -17,24 +34,24 @@ pub fn parse_command(raw_cmd: &str) -> Result<QueueCommands, String> {
         "ADD" => {
             let arg: String = arg.trim().to_string();
             if !arg.is_empty() {
-                Ok(QueueCommands::Add(arg))
+                Ok(Command::Queue(QueueCommands::Add(arg)))
             } else {
                 Err("Add must not be empty!".to_string())
             }
         }
-        "TAKE" if arg.trim().is_empty() => Ok(QueueCommands::Take),
+        "TAKE" if arg.trim().is_empty() => Ok(Command::Queue(QueueCommands::Take)),
         "TAKE" => Err("TAKE has no arguments".to_string()),
         "CONFIRM" => {
             let (id, try_no) = arg
                 .trim()
                 .split_once(" ")
                 .ok_or("CONFIRM expected '<id> <try>'")?;
-            Ok(QueueCommands::Confirm(
+            Ok(Command::Queue(QueueCommands::Confirm(
                 parse_number(id)?,
                 parse_number(try_no)?,
-            ))
+            )))
         }
-        "PING" => Ok(QueueCommands::Ping),
+        "PING" => Ok(Command::Ping),
         _ => Err(format!("Unknown Command: '{}'", cmd)),
     }
 }
@@ -51,24 +68,24 @@ mod tests {
 
     #[test]
     fn take_is_parsed() {
-        assert!(matches!(parse_command("TAKE"), Ok(QueueCommands::Take)));
+        assert!(matches!(
+            parse_command("TAKE"),
+            Ok(Command::Queue(QueueCommands::Take))
+        ));
     }
 
     #[test]
     fn ping_is_parsed() {
-        assert!(matches!(parse_command("PING"), Ok(QueueCommands::Ping)));
-        assert!(matches!(parse_command("ping"), Ok(QueueCommands::Ping)));
-        assert!(matches!(
-            parse_command("  PiNg \r\n"),
-            Ok(QueueCommands::Ping)
-        ));
+        assert!(matches!(parse_command("PING"), Ok(Command::Ping)));
+        assert!(matches!(parse_command("ping"), Ok(Command::Ping)));
+        assert!(matches!(parse_command("  PiNg \r\n"), Ok(Command::Ping)));
     }
 
     #[test]
     fn add_keeps_payload() {
         assert!(matches!(
             parse_command("ADD hello"),
-            Ok(QueueCommands::Add(p)) if p == "hello"
+            Ok(Command::Queue(QueueCommands::Add(p))) if p == "hello"
         ));
     }
 
@@ -76,7 +93,7 @@ mod tests {
     fn add_keeps_spaces_inside_payload() {
         assert!(matches!(
             parse_command("ADD hello big world"),
-            Ok(QueueCommands::Add(p)) if p == "hello big world"
+            Ok(Command::Queue(QueueCommands::Add(p))) if p == "hello big world"
         ));
     }
 
@@ -92,7 +109,7 @@ mod tests {
     fn confirm_parses_id_and_try() {
         assert!(matches!(
             parse_command("CONFIRM 5 2"),
-            Ok(QueueCommands::Confirm(5, 2))
+            Ok(Command::Queue(QueueCommands::Confirm(5, 2)))
         ));
     }
 
@@ -100,7 +117,7 @@ mod tests {
     fn confirm_accepts_max_u64() {
         assert!(matches!(
             parse_command("CONFIRM 18446744073709551615 1"),
-            Ok(QueueCommands::Confirm(u64::MAX, 1))
+            Ok(Command::Queue(QueueCommands::Confirm(u64::MAX, 1)))
         ));
     }
 
@@ -152,11 +169,23 @@ mod tests {
     fn surrounding_whitespace_and_newline_are_ignored() {
         assert!(matches!(
             parse_command("  TAKE \r\n"),
-            Ok(QueueCommands::Take)
+            Ok(Command::Queue(QueueCommands::Take))
         ));
         assert!(matches!(
             parse_command("CONFIRM 7  1\n"),
-            Ok(QueueCommands::Confirm(7, 1))
+            Ok(Command::Queue(QueueCommands::Confirm(7, 1)))
         ));
+    }
+
+    #[test]
+    fn command_for_logs_has_no_payload() {
+        let text = |line| {
+            parse_command(line)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .to_string()
+        };
+
+        assert_eq!(text("ADD secret"), "ADD (6 bytes)");
+        assert_eq!(text("CONFIRM 5 2"), "CONFIRM 5 2");
     }
 }

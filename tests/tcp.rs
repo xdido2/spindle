@@ -142,31 +142,96 @@ fn bad_utf8_gets_an_error_and_keeps_the_connection() {
 }
 
 #[test]
-fn second_client_waits_until_the_first_one_leaves() {
+fn ping_does_not_touch_the_queue() {
     let server = Server::start();
+    let mut client = server.connect();
 
-    let mut first = server.connect();
-    assert_eq!(first.request("ADD x"), "OK 1");
+    assert_eq!(client.request("ADD a"), "OK 1");
+    assert_eq!(client.request("PING"), "PONG");
+    assert_eq!(client.request("ping\r"), "PONG");
+    assert_eq!(client.request("ADD b"), "OK 2");
+    assert_eq!(client.request("TAKE"), "OK 1 1 a");
+}
 
-    // The server is single-threaded and busy with `first`.
+#[test]
+fn silent_client_does_not_block_the_others() {
+    let server = Server::start();
+    let mut silent = server.connect();
+    silent.send_raw("ADD half of a comm");
+
     let mut second = server.connect();
-    second
-        .writer
-        .set_read_timeout(Some(Duration::from_millis(300)))
-        .unwrap();
-    second.send_raw("TAKE\n");
-    assert!(
-        second.try_read_line().is_err(),
-        "second client got an answer too early"
-    );
+    assert_eq!(second.request("PING"), "PONG");
+    assert_eq!(second.request("ADD x"), "OK 1");
+
+    silent.send_raw("and\n");
+    assert_eq!(silent.read_line(), "OK 2");
+}
+
+#[test]
+fn every_job_goes_to_only_one_of_many_workers() {
+    const JOBS: usize = 200;
+    let server = Server::start();
+    let mut producer = server.connect();
+    for n in 0..JOBS {
+        producer.request(&format!("ADD {n}"));
+    }
+
+    let workers: Vec<_> = (0..8)
+        .map(|_| {
+            let mut client = server.connect();
+            thread::spawn(move || {
+                let mut done = Vec::new();
+                loop {
+                    let reply = client.request("TAKE");
+                    if reply == "EMPTY" {
+                        return done;
+                    }
+                    let words: Vec<&str> = reply.split(' ').collect();
+                    let confirm = format!("CONFIRM {} {}", words[1], words[2]);
+                    assert_eq!(client.request(&confirm), "OK");
+                    done.push(words[3].parse::<usize>().unwrap());
+                }
+            })
+        })
+        .collect();
+
+    let mut done: Vec<usize> = workers
+        .into_iter()
+        .flat_map(|worker| worker.join().unwrap())
+        .collect();
+    done.sort_unstable();
+    assert_eq!(done, (0..JOBS).collect::<Vec<_>>());
+}
+
+#[test]
+fn clients_over_the_limit_are_refused_until_a_place_is_free() {
+    let server = Server::start_with(&[("SPINDLE_MAX_CLIENTS", "2")]);
+    let mut first = server.connect();
+    let mut second = server.connect();
+    assert_eq!(first.request("PING"), "PONG");
+    assert_eq!(second.request("PING"), "PONG");
+
+    let mut third = server.connect();
+    assert_eq!(third.read_line(), "Err: too many clients");
+    assert!(third.try_read_line().is_err());
 
     drop(first);
+    let place_is_free = (0..50).any(|_| {
+        thread::sleep(Duration::from_millis(20));
+        matches!(server.connect().try_request("PING"), Ok(reply) if reply == "PONG")
+    });
+    assert!(place_is_free);
+}
 
-    second
-        .writer
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    assert_eq!(second.read_line(), "OK 1 1 x");
+#[test]
+fn silent_client_is_dropped_after_the_idle_time() {
+    let server = Server::start_with(&[("SPINDLE_IDLE_SECS", "1")]);
+    let mut client = server.connect();
+    assert_eq!(client.request("PING"), "PONG");
+
+    // closed by the server, not by the 5 second timeout of the test client
+    let err = client.try_read_line().unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
 }
 
 #[test]

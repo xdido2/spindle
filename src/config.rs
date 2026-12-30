@@ -16,6 +16,8 @@ pub struct Config {
     pub journal: String,
     pub rules: Rules,
     pub max_line: usize,
+    pub max_clients: usize,
+    pub idle: Duration, // silent client is dropped after this
     pub verbose: bool,
 }
 
@@ -53,6 +55,8 @@ impl Config {
                 max_jobs: count("SPINDLE_MAX_JOBS", rules.max_jobs, 1)?,
             },
             max_line: count("SPINDLE_MAX_LINE_BYTES", 1024 * 1024, MIN_LINE)?,
+            max_clients: count("SPINDLE_MAX_CLIENTS", 256, 1)?,
+            idle: seconds("SPINDLE_IDLE_SECS", 300)?,
             verbose: match text("SPINDLE_VERBOSE", "0")?.as_str() {
                 "1" | "true" => true,
                 "0" | "false" => false,

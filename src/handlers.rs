@@ -1,53 +1,40 @@
-use crate::commands::{QueueCommands, parse_command};
+use crate::commands::QueueCommands;
 use crate::queue::{ConfirmResult, Queue};
 
-pub fn handle_line(line: &str, queue: &mut Queue) -> String {
-    match parse_command(line) {
-        Ok(cmd) => match cmd {
-            QueueCommands::Ping => "PONG".to_string(),
-            QueueCommands::Add(payload) => match queue.add(payload) {
-                Ok(id) => format!("OK {}", id),
-                Err(e) => format!("Err: job was not saved: {}", e),
-            },
-            QueueCommands::Take => match queue.take() {
-                Ok(Some((id, try_no, payload))) => format!("OK {} {} {}", id, try_no, payload),
-                Ok(None) => "EMPTY".to_string(),
-                Err(e) => format!("Err: take was not saved: {}", e),
-            },
-            QueueCommands::Confirm(id, try_no) => match queue.confirm(id, try_no) {
-                Ok(ConfirmResult::Confirmed) => "OK".to_string(),
-                Ok(ConfirmResult::Expired) => "EXPIRED".to_string(),
-                Ok(ConfirmResult::NotFound) => "NOT_FOUND".to_string(),
-                Err(e) => format!("Err: confirm was not saved: {}", e),
-            },
+// Err = change was not saved, queue is the same as before the command
+pub fn run_command(cmd: QueueCommands, queue: &mut Queue) -> Result<String, String> {
+    match cmd {
+        QueueCommands::Add(payload) => match queue.add(payload) {
+            Ok(id) => Ok(format!("OK {}", id)),
+            Err(e) => Err(format!("job was not saved: {}", e)),
         },
-        Err(msg) => format!("Err: {}", msg),
+        QueueCommands::Take => match queue.take() {
+            Ok(Some((id, try_no, payload))) => Ok(format!("OK {} {} {}", id, try_no, payload)),
+            Ok(None) => Ok("EMPTY".to_string()),
+            Err(e) => Err(format!("take was not saved: {}", e)),
+        },
+        QueueCommands::Confirm(id, try_no) => match queue.confirm(id, try_no) {
+            Ok(ConfirmResult::Confirmed) => Ok("OK".to_string()),
+            Ok(ConfirmResult::Expired) => Ok("EXPIRED".to_string()),
+            Ok(ConfirmResult::NotFound) => Ok("NOT_FOUND".to_string()),
+            Err(e) => Err(format!("confirm was not saved: {}", e)),
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::{Command, parse_command};
     use crate::queue::Rules;
 
-    #[test]
-    fn ping_returns_pong() {
-        let mut q = Queue::new(Rules::default());
-
-        assert_eq!(handle_line("PING", &mut q), "PONG");
-        assert_eq!(handle_line("ping\r\n", &mut q), "PONG");
-    }
-
-    #[test]
-    fn ping_does_not_touch_queue() {
-        let mut q = Queue::new(Rules::default());
-        handle_line("ADD a", &mut q);
-
-        handle_line("PING", &mut q);
-
-        // job is still waiting, and the next id was not used up by PING
-        assert_eq!(handle_line("ADD b", &mut q), "OK 2");
-        assert_eq!(handle_line("TAKE", &mut q), "OK 1 1 a");
+    fn handle_line(line: &str, queue: &mut Queue) -> String {
+        let result = match parse_command(line) {
+            Ok(Command::Queue(cmd)) => run_command(cmd, queue),
+            Ok(other) => panic!("not a queue command: {other}"),
+            Err(msg) => Err(msg),
+        };
+        result.unwrap_or_else(|msg| format!("Err: {msg}"))
     }
 
     #[test]
