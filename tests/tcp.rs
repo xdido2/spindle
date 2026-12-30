@@ -342,3 +342,30 @@ fn server_lives_when_nobody_reads_its_logs() {
     let _ = fs::remove_dir_all(dir);
     assert_eq!(replies.map(Result::unwrap), ["OK 1", "OK 1 1 a"]);
 }
+
+#[test]
+fn dead_job_is_retried_and_survives_a_restart() {
+    let settings = [("SPINDLE_TIMEOUT_SECS", "1"), ("SPINDLE_MAX_TRIES", "1")];
+    let server = Server::start_with(&settings);
+    let mut client = server.connect();
+    client.request("ADD a");
+    client.request("ADD b");
+    client.request("TAKE");
+    client.request("TAKE");
+    thread::sleep(Duration::from_millis(1100));
+
+    assert_eq!(client.request("DEAD"), "OK 1 1 a");
+    assert_eq!(client.request("RETRY 1"), "OK 3");
+    assert_eq!(client.request("DROP 2"), "OK");
+    assert!(server.logs().contains("2 jobs set aside"));
+
+    let server = Server::start_in(server.crash(), &settings);
+    let mut client = server.connect();
+    assert_eq!(client.request("DEAD"), "EMPTY");
+    assert!(
+        client
+            .request("STATS")
+            .starts_with("OK waiting=1 taken=0 dead=0 journal_bytes=")
+    );
+    assert_eq!(client.request("TAKE"), "OK 3 1 a");
+}

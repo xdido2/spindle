@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
     io, iter,
+    ops::Bound,
     time::{Duration, Instant},
 };
 
@@ -63,6 +64,13 @@ pub enum ConfirmResult {
     Confirmed,
     Expired,  // this try is over: time is gone or other worker has the job
     NotFound, // unknown id or there was no such try
+}
+
+pub struct Stats {
+    pub waiting: usize,
+    pub taken: usize,
+    pub dead: usize,
+    pub journal_bytes: u64,
 }
 
 // Need to implement 3 queue commands: add, take, confirm!
@@ -215,6 +223,13 @@ impl Queue {
                 self.dead.insert(id);
                 self.set_state(id, State::Dead);
             }
+            LogJobEvent::Retry(id, new_id) => {
+                let payload = self.remove_dead("RETRY", id)?;
+                self.apply(LogJobEvent::Add(new_id, payload))?;
+            }
+            LogJobEvent::Drop(id) => {
+                self.remove_dead("DROP", id)?;
+            }
             LogJobEvent::LastId(id) => {
                 self.next_id = self.next_id.max(id);
             }
@@ -239,6 +254,15 @@ impl Queue {
             }
             _ => Err(format!("{event} {id}: no such job in progress")),
         }
+    }
+
+    // gives payload of the removed job
+    fn remove_dead(&mut self, event: &str, id: u64) -> Result<String, String> {
+        if !self.dead.remove(&id) {
+            return Err(format!("{event} {id}: job is not set aside"));
+        }
+        let job = self.jobs.remove(&id);
+        Ok(job.map(|job| job.payload).unwrap_or_default())
     }
 
     fn set_state(&mut self, id: u64, state: State) {
@@ -292,7 +316,14 @@ impl Queue {
         if expired.is_empty() {
             return Ok(());
         }
-        self.change(expired)
+
+        let dead_before = self.dead.len();
+        self.change(expired)?;
+        let dead = self.dead.len() - dead_before;
+        if dead > 0 {
+            log(&format!("{dead} jobs set aside, no tries left"));
+        }
+        Ok(())
     }
 
     // id alone is not enough: slow worker must not confirm a job that other worker has now
@@ -311,6 +342,51 @@ impl Queue {
 
         self.change(vec![LogJobEvent::Confirm(job_id)])?;
         Ok(ConfirmResult::Confirmed)
+    }
+
+    // first job set aside with id bigger than after_id: id, tries, payload
+    pub fn next_dead(&mut self, after_id: u64) -> io::Result<Option<(u64, u32, String)>> {
+        self.requeue_expired()?;
+
+        let next = (Bound::Excluded(after_id), Bound::Unbounded);
+        Ok(self.dead.range(next).next().map(|&id| {
+            let job = &self.jobs[&id];
+            (id, job.tries, job.payload.clone())
+        }))
+    }
+
+    // job starts from try 1 again, so it needs a new id: old workers know the old one
+    pub fn retry_dead(&mut self, job_id: u64) -> io::Result<Option<u64>> {
+        self.requeue_expired()?;
+        if !self.dead.contains(&job_id) {
+            return Ok(None);
+        }
+
+        let new_id = self.next_id + 1;
+        self.change(vec![LogJobEvent::Retry(job_id, new_id)])?;
+        Ok(Some(new_id))
+    }
+
+    // false = no such job set aside
+    pub fn drop_dead(&mut self, job_id: u64) -> io::Result<bool> {
+        self.requeue_expired()?;
+        if !self.dead.contains(&job_id) {
+            return Ok(false);
+        }
+
+        self.change(vec![LogJobEvent::Drop(job_id)])?;
+        Ok(true)
+    }
+
+    pub fn stats(&mut self) -> io::Result<Stats> {
+        self.requeue_expired()?;
+
+        Ok(Stats {
+            waiting: self.waiting.len(),
+            taken: self.taken.len(),
+            dead: self.dead.len(),
+            journal_bytes: self.log_jurnal.as_ref().map_or(0, LogJurnal::size),
+        })
     }
 }
 
@@ -1065,9 +1141,18 @@ mod tests {
         for step in 0..800 {
             // sometimes everything taken expires
             q.rules.timeout = Duration::from_secs(if random(10) == 0 { 0 } else { 3600 });
-            match random(3) {
+            match random(5) {
                 0 => drop(q.add(format!("job {step}")).unwrap()),
-                1 => drop(q.take().unwrap()),
+                1 | 2 => drop(q.take().unwrap()),
+                3 => {
+                    // half of the time first dead job is not there
+                    let dead = q.next_dead(0).unwrap().map_or(1, |(id, _, _)| id);
+                    if random(2) == 0 {
+                        q.retry_dead(dead).unwrap();
+                    } else {
+                        q.drop_dead(dead).unwrap();
+                    }
+                }
                 _ => {
                     let id = random(q.next_id + 1);
                     let tries = q.jobs.get(&id).map_or(1, |job| job.tries);
@@ -1083,7 +1168,83 @@ mod tests {
                 assert_eq!(state(&q), before, "step {step}");
             }
         }
-        assert!(!q.dead.is_empty() && !q.waiting.is_empty());
+        assert!(!q.waiting.is_empty());
         clean(&path);
+    }
+
+    // jobs 1..=count, all set aside
+    fn all_dead(count: u64) -> Queue {
+        let mut q = Queue::with_timeout(Duration::ZERO);
+        q.rules.max_tries = 1;
+        for n in 1..=count {
+            q.add(format!("job {n}")).unwrap();
+            q.take().unwrap();
+        }
+        q.requeue_expired().unwrap();
+        q
+    }
+
+    #[test]
+    fn dead_jobs_are_listed_one_by_one() {
+        let mut q = all_dead(2);
+
+        assert_eq!(q.next_dead(0).unwrap(), Some((1, 1, "job 1".to_string())));
+        assert_eq!(q.next_dead(1).unwrap(), Some((2, 1, "job 2".to_string())));
+        assert_eq!(q.next_dead(2).unwrap(), None);
+        assert_eq!(q.next_dead(u64::MAX).unwrap(), None);
+    }
+
+    #[test]
+    fn retried_job_gets_a_new_id_and_all_tries() {
+        let mut q = all_dead(1);
+        q.rules = Rules::default();
+
+        assert_eq!(q.retry_dead(1).unwrap(), Some(2));
+        assert_eq!(q.retry_dead(1).unwrap(), None);
+        assert_eq!(q.take().unwrap(), Some((2, 1, "job 1".to_string())));
+
+        // worker that had it before can't confirm it
+        assert_eq!(q.confirm(1, 1).unwrap(), ConfirmResult::NotFound);
+        assert_eq!(q.confirm(2, 1).unwrap(), ConfirmResult::Confirmed);
+    }
+
+    #[test]
+    fn dropped_job_is_gone() {
+        let mut q = all_dead(1);
+
+        assert!(q.drop_dead(1).unwrap());
+        assert!(!q.drop_dead(1).unwrap());
+        assert_eq!(q.next_dead(0).unwrap(), None);
+        assert!(q.jobs.is_empty());
+    }
+
+    #[test]
+    fn only_dead_jobs_can_be_retried_or_dropped() {
+        let mut q = Queue::new(Rules::default());
+        q.add("waiting".to_string()).unwrap();
+        q.add("taken".to_string()).unwrap();
+        q.take().unwrap();
+
+        for id in [1, 2, 3] {
+            assert_eq!(q.retry_dead(id).unwrap(), None);
+            assert!(!q.drop_dead(id).unwrap());
+        }
+        assert_eq!(q.jobs.len(), 2);
+    }
+
+    #[test]
+    fn stats_count_expired_jobs_right_away() {
+        let mut q = Queue::new(Rules::default());
+        for _ in 0..3 {
+            q.add("a".to_string()).unwrap();
+        }
+        q.take().unwrap();
+        let stats = q.stats().unwrap();
+        assert_eq!((stats.waiting, stats.taken, stats.dead), (2, 1, 0));
+
+        q.rules.timeout = Duration::ZERO;
+        q.rules.max_tries = 1;
+        let stats = q.stats().unwrap();
+        assert_eq!((stats.waiting, stats.taken, stats.dead), (2, 0, 1));
     }
 }

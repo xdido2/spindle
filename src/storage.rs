@@ -219,7 +219,9 @@ pub enum LogJobEvent {
     Confirm(u64),
     Requeue(u64),
     Dead(u64),
-    LastId(u64), // last given id, so ids don't start from 1 after rewrite
+    Retry(u64, u64), // dead job goes back to the queue: old id, new id
+    Drop(u64),       // dead job is deleted
+    LastId(u64),     // last given id, so ids don't start from 1 after rewrite
 }
 
 fn encode_lines(events: &[LogJobEvent]) -> String {
@@ -238,6 +240,8 @@ pub fn encode_event(event: &LogJobEvent) -> String {
         LogJobEvent::Confirm(job_id) => format!("CONFIRM {}", job_id),
         LogJobEvent::Requeue(job_id) => format!("REQUEUE {}", job_id),
         LogJobEvent::Dead(job_id) => format!("DEAD {}", job_id),
+        LogJobEvent::Retry(job_id, new_id) => format!("RETRY {} {}", job_id, new_id),
+        LogJobEvent::Drop(job_id) => format!("DROP {}", job_id),
         LogJobEvent::LastId(job_id) => format!("LAST_ID {}", job_id),
     }
 }
@@ -260,6 +264,13 @@ pub fn decode_event(line: &str) -> Result<LogJobEvent, String> {
         "CONFIRM" => Ok(LogJobEvent::Confirm(parse_id(arg)?)),
         "REQUEUE" => Ok(LogJobEvent::Requeue(parse_id(arg)?)),
         "DEAD" => Ok(LogJobEvent::Dead(parse_id(arg)?)),
+        "RETRY" => {
+            let (id, new_id) = arg
+                .split_once(" ")
+                .ok_or("RETRY expected '<id> <new id>'")?;
+            Ok(LogJobEvent::Retry(parse_id(id)?, parse_id(new_id)?))
+        }
+        "DROP" => Ok(LogJobEvent::Drop(parse_id(arg)?)),
         "LAST_ID" => Ok(LogJobEvent::LastId(parse_id(arg)?)),
         other => Err(format!("Unknown command: {}", other)),
     }
@@ -531,6 +542,8 @@ mod tests {
             LogJobEvent::Requeue(4),
             LogJobEvent::Dead(u64::MAX),
             LogJobEvent::LastId(6),
+            LogJobEvent::Retry(7, 8),
+            LogJobEvent::Drop(9),
         ];
 
         for event in &events {
@@ -565,6 +578,8 @@ mod tests {
         assert!(decode_event("CONFIRM").is_err());
         assert!(decode_event("REQUEUE").is_err());
         assert!(decode_event("DEAD").is_err());
+        assert!(decode_event("DROP").is_err());
+        assert!(decode_event("RETRY 1").is_err());
     }
 
     #[test]

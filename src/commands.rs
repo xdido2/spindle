@@ -9,6 +9,11 @@ pub enum QueueCommands {
     Add(String),
     Take,
     Confirm(u64, u32), // job id and number of the try, both come from TAKE
+    // jobs set aside after all tries
+    Dead(u64), // first one after this id
+    Retry(u64),
+    Drop(u64),
+    Stats,
 }
 
 // for logs, so no payload here
@@ -20,6 +25,10 @@ impl fmt::Display for Command {
                 QueueCommands::Add(payload) => write!(f, "ADD ({} bytes)", payload.len()),
                 QueueCommands::Take => write!(f, "TAKE"),
                 QueueCommands::Confirm(id, try_no) => write!(f, "CONFIRM {id} {try_no}"),
+                QueueCommands::Dead(after_id) => write!(f, "DEAD {after_id}"),
+                QueueCommands::Retry(id) => write!(f, "RETRY {id}"),
+                QueueCommands::Drop(id) => write!(f, "DROP {id}"),
+                QueueCommands::Stats => write!(f, "STATS"),
             },
         }
     }
@@ -51,6 +60,12 @@ pub fn parse_command(raw_cmd: &str) -> Result<Command, String> {
                 parse_number(try_no)?,
             )))
         }
+        // ids start from 1, so DEAD alone begins from the first job
+        "DEAD" if arg.trim().is_empty() => Ok(Command::Queue(QueueCommands::Dead(0))),
+        "DEAD" => Ok(Command::Queue(QueueCommands::Dead(parse_number(arg)?))),
+        "RETRY" => Ok(Command::Queue(QueueCommands::Retry(parse_number(arg)?))),
+        "DROP" => Ok(Command::Queue(QueueCommands::Drop(parse_number(arg)?))),
+        "STATS" => Ok(Command::Queue(QueueCommands::Stats)),
         "PING" => Ok(Command::Ping),
         _ => Err(format!("Unknown Command: '{}'", cmd)),
     }
@@ -187,5 +202,29 @@ mod tests {
 
         assert_eq!(text("ADD secret"), "ADD (6 bytes)");
         assert_eq!(text("CONFIRM 5 2"), "CONFIRM 5 2");
+    }
+
+    #[test]
+    fn commands_for_dead_jobs_are_parsed() {
+        assert!(matches!(
+            parse_command("DEAD"),
+            Ok(Command::Queue(QueueCommands::Dead(0)))
+        ));
+        assert!(matches!(
+            parse_command("dead 7"),
+            Ok(Command::Queue(QueueCommands::Dead(7)))
+        ));
+        assert!(matches!(
+            parse_command("RETRY 7"),
+            Ok(Command::Queue(QueueCommands::Retry(7)))
+        ));
+        assert!(matches!(
+            parse_command("DROP 7"),
+            Ok(Command::Queue(QueueCommands::Drop(7)))
+        ));
+        assert!(parse_command("DEAD x").is_err());
+        assert!(parse_command("RETRY").is_err());
+        assert!(parse_command("DROP").is_err());
+        assert!(parse_command("DROP 1 2").is_err());
     }
 }

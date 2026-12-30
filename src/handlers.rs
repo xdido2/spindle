@@ -19,6 +19,28 @@ pub fn run_command(cmd: QueueCommands, queue: &mut Queue) -> Result<String, Stri
             Ok(ConfirmResult::NotFound) => Ok("NOT_FOUND".to_string()),
             Err(e) => Err(format!("confirm was not saved: {}", e)),
         },
+        QueueCommands::Dead(after_id) => match queue.next_dead(after_id) {
+            Ok(Some((id, tries, payload))) => Ok(format!("OK {} {} {}", id, tries, payload)),
+            Ok(None) => Ok("EMPTY".to_string()),
+            Err(e) => Err(format!("expired jobs were not saved: {}", e)),
+        },
+        QueueCommands::Retry(id) => match queue.retry_dead(id) {
+            Ok(Some(new_id)) => Ok(format!("OK {}", new_id)),
+            Ok(None) => Ok("NOT_FOUND".to_string()),
+            Err(e) => Err(format!("retry was not saved: {}", e)),
+        },
+        QueueCommands::Drop(id) => match queue.drop_dead(id) {
+            Ok(true) => Ok("OK".to_string()),
+            Ok(false) => Ok("NOT_FOUND".to_string()),
+            Err(e) => Err(format!("drop was not saved: {}", e)),
+        },
+        QueueCommands::Stats => match queue.stats() {
+            Ok(stats) => Ok(format!(
+                "OK waiting={} taken={} dead={} journal_bytes={}",
+                stats.waiting, stats.taken, stats.dead, stats.journal_bytes
+            )),
+            Err(e) => Err(format!("expired jobs were not saved: {}", e)),
+        },
     }
 }
 
@@ -136,5 +158,29 @@ mod tests {
         assert_eq!(handle_line("ADD hello\r\n", &mut q), "OK 1");
         assert_eq!(handle_line("TAKE\n", &mut q), "OK 1 1 hello");
         assert_eq!(handle_line("CONFIRM 1 1\r\n", &mut q), "OK");
+    }
+
+    #[test]
+    fn dead_jobs_can_be_seen_retried_and_dropped() {
+        let mut q = Queue::new(Rules {
+            timeout: std::time::Duration::ZERO,
+            max_tries: 1,
+            ..Rules::default()
+        });
+        for name in ["ADD a b", "TAKE", "ADD c", "TAKE"] {
+            handle_line(name, &mut q);
+        }
+
+        assert_eq!(handle_line("DEAD", &mut q), "OK 1 1 a b");
+        assert_eq!(handle_line("DEAD 1", &mut q), "OK 2 1 c");
+        assert_eq!(handle_line("DEAD 2", &mut q), "EMPTY");
+        assert_eq!(handle_line("RETRY 1", &mut q), "OK 3");
+        assert_eq!(handle_line("RETRY 1", &mut q), "NOT_FOUND");
+        assert_eq!(handle_line("DROP 2", &mut q), "OK");
+        assert_eq!(handle_line("DROP 2", &mut q), "NOT_FOUND");
+        assert_eq!(
+            handle_line("STATS", &mut q),
+            "OK waiting=1 taken=0 dead=0 journal_bytes=0"
+        );
     }
 }
