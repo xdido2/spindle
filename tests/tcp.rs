@@ -369,3 +369,58 @@ fn dead_job_is_retried_and_survives_a_restart() {
     );
     assert_eq!(client.request("TAKE"), "OK 3 1 a");
 }
+
+#[test]
+fn server_with_a_token_wants_auth_first() {
+    let server = Server::start_with(&[("SPINDLE_TOKEN", "s3cret"), ("SPINDLE_VERBOSE", "1")]);
+    let mut client = server.connect();
+
+    // healthcheck works without a token
+    assert_eq!(client.request("PING"), "PONG");
+    for command in ["ADD a", "TAKE", "CONFIRM 1 1", "DEAD", "STATS"] {
+        assert_eq!(client.request(command), "Err: say AUTH <token> first");
+    }
+    assert!(client.request(&"x".repeat(2000)).contains("1024 bytes"));
+
+    assert_eq!(client.request("AUTH s3cret"), "OK");
+    assert_eq!(client.request(&format!("ADD {}", "x".repeat(2000))), "OK 1");
+
+    // every connection says it again
+    let mut other = server.connect();
+    assert!(other.request("TAKE").starts_with("Err"));
+    assert!(!server.logs().contains("s3cret"));
+}
+
+#[test]
+fn wrong_token_closes_the_connection() {
+    let server = Server::start_with(&[("SPINDLE_TOKEN", "s3cret")]);
+    let mut client = server.connect();
+
+    assert_eq!(client.request("AUTH guess"), "Err: wrong token");
+    assert!(client.try_request("AUTH s3cret").is_err());
+    assert!(server.logs().contains("wrong token"));
+    assert!(!server.logs().contains("guess"));
+}
+
+#[test]
+fn auth_on_a_server_without_a_token_is_an_error() {
+    let server = Server::start();
+    let mut client = server.connect();
+
+    assert!(
+        client
+            .request("AUTH x")
+            .starts_with("Err: this server has no token")
+    );
+    assert_eq!(client.request("ADD a"), "OK 1");
+}
+
+#[test]
+fn open_address_without_a_token_gives_a_warning() {
+    let open = [("SPINDLE_ADDR", "0.0.0.0:0")];
+    assert!(Server::start_with(&open).logs().contains("warning"));
+
+    let with_token = [("SPINDLE_ADDR", "0.0.0.0:0"), ("SPINDLE_TOKEN", "x")];
+    assert!(!Server::start_with(&with_token).logs().contains("warning"));
+    assert!(!Server::start().logs().contains("warning"));
+}

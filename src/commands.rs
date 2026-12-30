@@ -2,6 +2,7 @@ use std::{fmt, str::FromStr};
 
 pub enum Command {
     Ping,
+    Auth(String),
     Queue(QueueCommands),
 }
 
@@ -16,11 +17,12 @@ pub enum QueueCommands {
     Stats,
 }
 
-// for logs, so no payload here
+// for logs, so no payload and no token here
 impl fmt::Display for Command {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Command::Ping => write!(f, "PING"),
+            Command::Auth(_) => write!(f, "AUTH"),
             Command::Queue(command) => match command {
                 QueueCommands::Add(payload) => write!(f, "ADD ({} bytes)", payload.len()),
                 QueueCommands::Take => write!(f, "TAKE"),
@@ -66,6 +68,7 @@ pub fn parse_command(raw_cmd: &str) -> Result<Command, String> {
         "RETRY" => Ok(Command::Queue(QueueCommands::Retry(parse_number(arg)?))),
         "DROP" => Ok(Command::Queue(QueueCommands::Drop(parse_number(arg)?))),
         "STATS" => Ok(Command::Queue(QueueCommands::Stats)),
+        "AUTH" => Ok(Command::Auth(arg.trim().to_string())),
         "PING" => Ok(Command::Ping),
         _ => Err(format!("Unknown Command: '{}'", cmd)),
     }
@@ -201,6 +204,7 @@ mod tests {
         };
 
         assert_eq!(text("ADD secret"), "ADD (6 bytes)");
+        assert_eq!(text("AUTH secret"), "AUTH");
         assert_eq!(text("CONFIRM 5 2"), "CONFIRM 5 2");
     }
 

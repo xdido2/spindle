@@ -12,7 +12,7 @@ use std::{
 
 use crate::{
     commands::{Command, QueueCommands, parse_command},
-    config::Config,
+    config::{Config, MIN_LINE},
     handlers::run_command,
     logging::log,
     queue::Queue,
@@ -21,6 +21,9 @@ use crate::{
 
 // client that doesn't read its replies is dropped after this
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+// time to say AUTH, strangers must not hold places for long
+const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Server {
     config: Config,
@@ -55,20 +58,30 @@ impl Server {
     }
 
     fn talk(&self, stream: &TcpStream, peer: &str) -> io::Result<()> {
+        let mut session = Session {
+            trusted: self.config.token.is_none(),
+            over: false,
+        };
         stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(self.config.idle))?;
 
         // writer can borrow the same socket at once.
         let mut reader = BufReader::new(stream);
         let mut writer = stream;
 
-        while let Some(line) = read_line(&mut reader, self.config.max_line)? {
-            let mut reply = match line {
-                Line::Text(line) => self.answer(&line, peer),
-                Line::TooLong => {
-                    format!("Err: line is longer than {} bytes", self.config.max_line)
-                }
-                Line::NotUtf8 => "Err: line is not valid UTF-8".to_string(),
+        while !session.over {
+            // stranger gets less time and less memory
+            let (idle, max_line) = if session.trusted {
+                (self.config.idle, self.config.max_line)
+            } else {
+                (self.config.idle.min(AUTH_TIMEOUT), MIN_LINE)
+            };
+            stream.set_read_timeout(Some(idle))?;
+
+            let mut reply = match read_line(&mut reader, max_line)? {
+                Some(Line::Text(line)) => self.answer(&line, peer, &mut session),
+                Some(Line::TooLong) => format!("Err: line is longer than {max_line} bytes"),
+                Some(Line::NotUtf8) => "Err: line is not valid UTF-8".to_string(),
+                None => break,
             };
 
             // '\n' at the end, so client knows where reply ends
@@ -79,7 +92,7 @@ impl Server {
         Ok(())
     }
 
-    fn answer(&self, line: &str, peer: &str) -> String {
+    fn answer(&self, line: &str, peer: &str, session: &mut Session) -> String {
         let command = match parse_command(line) {
             Ok(command) => command,
             Err(msg) => return format!("Err: {msg}"),
@@ -89,6 +102,19 @@ impl Server {
         let reply = match command {
             // no lock here, so PING works while disk is slow
             Command::Ping => "PONG".to_string(),
+            Command::Auth(token) => match &self.config.token {
+                None => "Err: this server has no token".to_string(),
+                Some(right) if right.is(&token) => {
+                    session.trusted = true;
+                    "OK".to_string()
+                }
+                Some(_) => {
+                    log(&format!("[{peer}] wrong token"));
+                    session.over = true;
+                    "Err: wrong token".to_string()
+                }
+            },
+            Command::Queue(_) if !session.trusted => "Err: say AUTH <token> first".to_string(),
             Command::Queue(command) => self.run_on_queue(command).unwrap_or_else(|msg| {
                 log(&msg);
                 format!("Err: {msg}")
@@ -122,6 +148,11 @@ impl Server {
             Err(_) => stop("queue state is unknown"),
         }
     }
+}
+
+struct Session {
+    trusted: bool, // said the right token or no token is needed
+    over: bool,    // close after this reply
 }
 
 // queue in memory can't be trusted, but the journal can: next start replays it

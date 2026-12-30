@@ -1,6 +1,7 @@
 use std::{
     env::{self, VarError},
-    fmt::Display,
+    fmt::{self, Display},
+    fs,
     str::FromStr,
     time::Duration,
 };
@@ -8,7 +9,39 @@ use std::{
 use crate::queue::Rules;
 
 // every command except ADD must fit in the shortest line
-const MIN_LINE: usize = 1024;
+pub const MIN_LINE: usize = 1024;
+const MAX_TOKEN: usize = 512;
+
+pub struct Token(String);
+
+impl Token {
+    fn new(name: &str, text: &str) -> Result<Token, String> {
+        let text = text.trim();
+        // empty token is a forgotten variable, not "no token": don't open the door silently
+        if text.is_empty() {
+            return Err(format!("{name}: token is empty"));
+        }
+        if text.len() > MAX_TOKEN || text.contains(char::is_whitespace) {
+            return Err(format!(
+                "{name}: token must be one word, {MAX_TOKEN} bytes or less"
+            ));
+        }
+        Ok(Token(text.to_string()))
+    }
+
+    // looks at every byte, so time of the answer doesn't tell how much is guessed
+    pub fn is(&self, other: &str) -> bool {
+        let bytes = self.0.bytes().zip(other.bytes());
+        self.0.len() == other.len() && bytes.fold(0, |diff, (a, b)| diff | (a ^ b)) == 0
+    }
+}
+
+// token never goes to logs
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "Token(***)")
+    }
+}
 
 #[derive(Debug)]
 pub struct Config {
@@ -18,6 +51,7 @@ pub struct Config {
     pub max_line: usize,
     pub max_clients: usize,
     pub idle: Duration, // silent client is dropped after this
+    pub token: Option<Token>,
     pub verbose: bool,
 }
 
@@ -57,12 +91,29 @@ impl Config {
             max_line: count("SPINDLE_MAX_LINE_BYTES", 1024 * 1024, MIN_LINE)?,
             max_clients: count("SPINDLE_MAX_CLIENTS", 256, 1)?,
             idle: seconds("SPINDLE_IDLE_SECS", 300)?,
+            token: token(&var)?,
             verbose: match text("SPINDLE_VERBOSE", "0")?.as_str() {
                 "1" | "true" => true,
                 "0" | "false" => false,
                 other => return Err(format!("SPINDLE_VERBOSE: expected 1 or 0, got '{other}'")),
             },
         })
+    }
+}
+
+fn token(var: impl Fn(&str) -> Result<String, VarError>) -> Result<Option<Token>, String> {
+    const TOKEN: &str = "SPINDLE_TOKEN";
+    const FILE: &str = "SPINDLE_TOKEN_FILE";
+
+    match (var(TOKEN), var(FILE)) {
+        (Err(VarError::NotPresent), Err(VarError::NotPresent)) => Ok(None),
+        (Ok(text), Err(VarError::NotPresent)) => Token::new(TOKEN, &text).map(Some),
+        (Err(VarError::NotPresent), Ok(path)) => {
+            let text = fs::read_to_string(&path).map_err(|e| format!("{FILE}: {path}: {e}"))?;
+            Token::new(FILE, &text).map(Some)
+        }
+        (Ok(_), Ok(_)) => Err(format!("{TOKEN}: use it or {FILE}, not both")),
+        (Err(e), _) | (_, Err(e)) => Err(format!("{TOKEN}: {e}")),
     }
 }
 
@@ -136,6 +187,37 @@ mod tests {
         ] {
             let err = read(&[(name, value)]).unwrap_err();
             assert!(err.starts_with(name), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn token_comes_from_variable_or_file() {
+        assert!(read(&[]).unwrap().token.is_none());
+
+        let token = read(&[("SPINDLE_TOKEN", "abc")]).unwrap().token.unwrap();
+        assert!(token.is("abc"));
+        assert!(!token.is("abd") && !token.is("ab") && !token.is("abcd") && !token.is(""));
+        assert_eq!(format!("{token:?}"), "Token(***)");
+
+        let path = env::temp_dir().join(format!("spindle-{}-token", std::process::id()));
+        fs::write(&path, "from-file\n").unwrap();
+        let config = read(&[("SPINDLE_TOKEN_FILE", path.to_str().unwrap())]).unwrap();
+        assert!(config.token.unwrap().is("from-file"));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn bad_token_stops_the_start() {
+        let long = "x".repeat(MAX_TOKEN + 1);
+        for vars in [
+            &[("SPINDLE_TOKEN", "")][..],
+            &[("SPINDLE_TOKEN", "two words")],
+            &[("SPINDLE_TOKEN", long.as_str())],
+            &[("SPINDLE_TOKEN_FILE", "/no/such/file")],
+            &[("SPINDLE_TOKEN", "a"), ("SPINDLE_TOKEN_FILE", "b")],
+        ] {
+            let err = read(vars).unwrap_err();
+            assert!(err.starts_with("SPINDLE_TOKEN"), "got: {err}");
         }
     }
 }

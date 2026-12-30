@@ -45,6 +45,9 @@ fn run() -> Result<(), String> {
     let listener =
         TcpListener::bind(&config.addr).map_err(|e| format!("address {}: {e}", config.addr))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    if config.token.is_none() && !addr.ip().is_loopback() {
+        log("warning: no SPINDLE_TOKEN, anyone who can reach this address controls the queue");
+    }
     log(&format!("listening on {addr}"));
 
     Server::new(config, queue).run(&listener);
