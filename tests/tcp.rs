@@ -137,10 +137,10 @@ fn add_take_confirm_work_over_the_socket() {
 
     assert_eq!(client.request("ADD hello"), "OK 1");
     assert_eq!(client.request("ADD world"), "OK 2");
-    assert_eq!(client.request("TAKE"), "OK 1 hello");
-    assert_eq!(client.request("CONFIRM 1"), "OK");
-    assert_eq!(client.request("CONFIRM 1"), "NOT_FOUND");
-    assert_eq!(client.request("CONFIRM 99"), "NOT_FOUND");
+    assert_eq!(client.request("TAKE"), "OK 1 1 hello");
+    assert_eq!(client.request("CONFIRM 1 1"), "OK");
+    assert_eq!(client.request("CONFIRM 1 1"), "NOT_FOUND");
+    assert_eq!(client.request("CONFIRM 99 1"), "NOT_FOUND");
 }
 
 #[test]
@@ -160,7 +160,7 @@ fn several_commands_in_one_write_get_several_answers() {
 
     assert_eq!(client.read_line(), "OK 1");
     assert_eq!(client.read_line(), "OK 2");
-    assert_eq!(client.read_line(), "OK 1 a");
+    assert_eq!(client.read_line(), "OK 1 1 a");
 }
 
 #[test]
@@ -175,7 +175,7 @@ fn one_command_split_across_writes_is_still_one_command() {
     client.send_raw("lo\n");
 
     assert_eq!(client.read_line(), "OK 1");
-    assert_eq!(client.request("TAKE"), "OK 1 hello");
+    assert_eq!(client.request("TAKE"), "OK 1 1 hello");
 }
 
 #[test]
@@ -186,7 +186,7 @@ fn bad_input_gets_an_error_and_keeps_the_connection() {
     assert!(client.request("BOGUS").starts_with("Err"));
     assert!(client.request("").starts_with("Err"));
     assert!(client.request("ADD").starts_with("Err"));
-    assert!(client.request("CONFIRM abc").starts_with("Err"));
+    assert!(client.request("CONFIRM abc 1").starts_with("Err"));
 
     // Still alive and the queue is untouched.
     assert_eq!(client.request("ADD ok"), "OK 1");
@@ -211,7 +211,7 @@ fn queue_state_survives_a_reconnect() {
     drop(first);
 
     let mut second = Client::connect();
-    assert_eq!(second.request("TAKE"), "OK 1 keep");
+    assert_eq!(second.request("TAKE"), "OK 1 1 keep");
 }
 
 #[test]
@@ -224,12 +224,12 @@ fn command_cut_by_a_disconnect_is_not_executed() {
         client.request("TAKE");
     }
 
-    // it wanted to say CONFIRM 12
-    client.send_raw("CONFIRM 1");
+    // it wanted to say CONFIRM 1 12, and try 1 of job 1 is real
+    client.send_raw("CONFIRM 1 1");
     drop(client);
 
     let mut next = Client::connect();
-    assert_eq!(next.request("CONFIRM 1"), "OK");
+    assert_eq!(next.request("CONFIRM 1 1"), "OK");
 }
 
 #[test]
@@ -287,7 +287,7 @@ fn second_client_waits_until_the_first_one_leaves() {
         .writer
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-    assert_eq!(second.read_line(), "OK 1 x");
+    assert_eq!(second.read_line(), "OK 1 1 x");
 }
 
 #[test]
@@ -298,9 +298,9 @@ fn state_survives_a_killed_server() {
     assert_eq!(client.request("ADD a"), "OK 1");
     assert_eq!(client.request("ADD b"), "OK 2");
     assert_eq!(client.request("ADD c"), "OK 3");
-    assert_eq!(client.request("TAKE"), "OK 1 a");
-    assert_eq!(client.request("CONFIRM 1"), "OK");
-    assert_eq!(client.request("TAKE"), "OK 2 b");
+    assert_eq!(client.request("TAKE"), "OK 1 1 a");
+    assert_eq!(client.request("CONFIRM 1 1"), "OK");
+    assert_eq!(client.request("TAKE"), "OK 2 1 b");
 
     let dir = server.crash();
     drop(client);
@@ -309,10 +309,10 @@ fn state_survives_a_killed_server() {
     let mut client = Client::connect();
 
     // 1 was confirmed, 2 is still in progress, 3 is still waiting.
-    assert_eq!(client.request("TAKE"), "OK 3 c");
+    assert_eq!(client.request("TAKE"), "OK 3 1 c");
     assert_eq!(client.request("TAKE"), "EMPTY");
-    assert_eq!(client.request("CONFIRM 2"), "OK");
-    assert_eq!(client.request("CONFIRM 1"), "NOT_FOUND");
+    assert_eq!(client.request("CONFIRM 2 1"), "OK");
+    assert_eq!(client.request("CONFIRM 1 1"), "NOT_FOUND");
     // Ids go on after the old ones.
     assert_eq!(client.request("ADD d"), "OK 4");
 }

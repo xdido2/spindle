@@ -10,11 +10,11 @@ pub fn handle_line(line: &str, queue: &mut Queue) -> String {
                 Err(e) => format!("Err: job was not saved: {}", e),
             },
             QueueCommands::Take => match queue.take() {
-                Ok(Some((id, payload))) => format!("OK {} {}", id, payload),
+                Ok(Some((id, try_no, payload))) => format!("OK {} {} {}", id, try_no, payload),
                 Ok(None) => "EMPTY".to_string(),
                 Err(e) => format!("Err: take was not saved: {}", e),
             },
-            QueueCommands::Confirm(id) => match queue.confirm(id) {
+            QueueCommands::Confirm(id, try_no) => match queue.confirm(id, try_no) {
                 Ok(ConfirmResult::Confirmed) => "OK".to_string(),
                 Ok(ConfirmResult::Expired) => "EXPIRED".to_string(),
                 Ok(ConfirmResult::NotFound) => "NOT_FOUND".to_string(),
@@ -46,7 +46,7 @@ mod tests {
 
         // job is still waiting, and the next id was not used up by PING
         assert_eq!(handle_line("ADD b", &mut q), "OK 2");
-        assert_eq!(handle_line("TAKE", &mut q), "OK 1 a");
+        assert_eq!(handle_line("TAKE", &mut q), "OK 1 1 a");
     }
 
     #[test]
@@ -62,7 +62,7 @@ mod tests {
         let mut q = Queue::new();
         handle_line("ADD hello big world", &mut q);
 
-        assert_eq!(handle_line("TAKE", &mut q), "OK 1 hello big world");
+        assert_eq!(handle_line("TAKE", &mut q), "OK 1 1 hello big world");
     }
 
     #[test]
@@ -78,8 +78,8 @@ mod tests {
         handle_line("ADD a", &mut q);
         handle_line("ADD b", &mut q);
 
-        assert_eq!(handle_line("TAKE", &mut q), "OK 1 a");
-        assert_eq!(handle_line("TAKE", &mut q), "OK 2 b");
+        assert_eq!(handle_line("TAKE", &mut q), "OK 1 1 a");
+        assert_eq!(handle_line("TAKE", &mut q), "OK 2 1 b");
         assert_eq!(handle_line("TAKE", &mut q), "EMPTY");
     }
 
@@ -89,7 +89,7 @@ mod tests {
         handle_line("ADD a", &mut q);
         handle_line("TAKE", &mut q);
 
-        assert_eq!(handle_line("CONFIRM 1", &mut q), "OK");
+        assert_eq!(handle_line("CONFIRM 1 1", &mut q), "OK");
     }
 
     #[test]
@@ -98,8 +98,8 @@ mod tests {
         handle_line("ADD a", &mut q);
         handle_line("TAKE", &mut q);
 
-        assert_eq!(handle_line("CONFIRM 1", &mut q), "OK");
-        assert_eq!(handle_line("CONFIRM 1", &mut q), "NOT_FOUND");
+        assert_eq!(handle_line("CONFIRM 1 1", &mut q), "OK");
+        assert_eq!(handle_line("CONFIRM 1 1", &mut q), "NOT_FOUND");
     }
 
     #[test]
@@ -107,7 +107,7 @@ mod tests {
         let mut q = Queue::new();
         handle_line("ADD a", &mut q);
 
-        assert_eq!(handle_line("CONFIRM 1", &mut q), "NOT_FOUND");
+        assert_eq!(handle_line("CONFIRM 1 1", &mut q), "NOT_FOUND");
     }
 
     #[test]
@@ -118,15 +118,15 @@ mod tests {
 
         std::thread::sleep(std::time::Duration::from_millis(30));
 
-        assert_eq!(handle_line("CONFIRM 1", &mut q), "EXPIRED");
-        assert_eq!(handle_line("CONFIRM 2", &mut q), "NOT_FOUND");
+        assert_eq!(handle_line("CONFIRM 1 1", &mut q), "EXPIRED");
+        assert_eq!(handle_line("CONFIRM 2 1", &mut q), "NOT_FOUND");
     }
 
     #[test]
     fn confirm_unknown_id_returns_not_found() {
         let mut q = Queue::new();
 
-        assert_eq!(handle_line("CONFIRM 42", &mut q), "NOT_FOUND");
+        assert_eq!(handle_line("CONFIRM 42 1", &mut q), "NOT_FOUND");
     }
 
     #[test]
@@ -136,7 +136,7 @@ mod tests {
         assert!(handle_line("", &mut q).starts_with("Err: "));
         assert!(handle_line("DELETE 1", &mut q).starts_with("Err: "));
         assert!(handle_line("ADD", &mut q).starts_with("Err: "));
-        assert!(handle_line("CONFIRM abc", &mut q).starts_with("Err: "));
+        assert!(handle_line("CONFIRM abc 1", &mut q).starts_with("Err: "));
 
         assert_eq!(handle_line("TAKE", &mut q), "EMPTY");
     }
@@ -146,7 +146,7 @@ mod tests {
         let mut q = Queue::new();
 
         assert_eq!(handle_line("ADD hello\r\n", &mut q), "OK 1");
-        assert_eq!(handle_line("TAKE\n", &mut q), "OK 1 hello");
-        assert_eq!(handle_line("CONFIRM 1\r\n", &mut q), "OK");
+        assert_eq!(handle_line("TAKE\n", &mut q), "OK 1 1 hello");
+        assert_eq!(handle_line("CONFIRM 1 1\r\n", &mut q), "OK");
     }
 }

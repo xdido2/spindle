@@ -6,13 +6,13 @@ use std::{
 
 use crate::storage::{LogJobEvent, LogJurnal, invalid_data, load_events, rewrite_journal};
 
-const MAX_RETRY_ATTEMPTS: u8 = 3;
+const MAX_RETRY_ATTEMPTS: u32 = 3;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Job {
     job_id: u64,
     payload: String,
-    tries: u8,
+    tries: u32, // also the number of the current try
     taken_at: Option<Instant>,
 }
 
@@ -28,8 +28,8 @@ pub struct Queue {
 #[derive(Debug, PartialEq)]
 pub enum ConfirmResult {
     Confirmed,
-    Expired,  // was taken, but its time gone
-    NotFound, // unknown id
+    Expired,  // this try is over: time is gone or other worker has the job
+    NotFound, // unknown id or there was no such try
 }
 
 // Need to implement 3 queue commands: add, take, confirm!
@@ -176,7 +176,8 @@ impl Queue {
         self.log_jurnal.as_ref().is_some_and(LogJurnal::is_broken)
     }
 
-    pub fn take(&mut self) -> io::Result<Option<(u64, String)>> {
+    // gives job id, number of the try and payload
+    pub fn take(&mut self) -> io::Result<Option<(u64, u32, String)>> {
         self.requeue_expired()?;
 
         let job_id = match self.jobs.front() {
@@ -192,10 +193,11 @@ impl Queue {
             Some(mut job) => {
                 let job_payload = job.payload.clone();
                 job.tries += 1;
+                let try_no = job.tries;
                 job.taken_at = Some(Instant::now());
                 self.in_progress.insert(job_id, job);
 
-                Ok(Some((job_id, job_payload)))
+                Ok(Some((job_id, try_no, job_payload)))
             }
             None => Ok(None),
         }
@@ -240,19 +242,19 @@ impl Queue {
         Ok(())
     }
 
-    pub fn confirm(&mut self, job_id: u64) -> io::Result<ConfirmResult> {
+    // id alone is not enough: slow worker must not confirm a job that other worker has now
+    pub fn confirm(&mut self, job_id: u64, try_no: u32) -> io::Result<ConfirmResult> {
         self.requeue_expired()?;
 
-        // not in progress, nothing changed, nothing to log
-        if !self.in_progress.contains_key(&job_id) {
-            // tries > 0 means it was taken and time ran out
-            let expired = self
-                .jobs
-                .iter()
-                .any(|job| job.job_id == job_id && job.tries > 0)
-                || self.dead_jobs.iter().any(|job| job.job_id == job_id);
+        // not this try in progress, nothing changed, nothing to log
+        let taken = self.in_progress.get(&job_id);
+        if taken.is_none_or(|job| job.tries != try_no) {
+            let tries = taken
+                .or_else(|| self.jobs.iter().find(|job| job.job_id == job_id))
+                .or_else(|| self.dead_jobs.iter().find(|job| job.job_id == job_id))
+                .map_or(0, |job| job.tries);
 
-            return Ok(if expired {
+            return Ok(if (1..=tries).contains(&try_no) {
                 ConfirmResult::Expired
             } else {
                 ConfirmResult::NotFound
@@ -303,7 +305,7 @@ mod tests {
 
         disk.0.lock().unwrap().room = None;
         assert_eq!(q.add("b".to_string()).unwrap(), 2);
-        assert_eq!(q.take().unwrap(), Some((1, "a".to_string())));
+        assert_eq!(q.take().unwrap(), Some((1, 1, "a".to_string())));
         assert_eq!(disk.text(), "ADD 1 a\nADD 2 b\nTAKE 1\n");
     }
 
@@ -324,8 +326,8 @@ mod tests {
         let first_id: u64 = q.add("a".to_string()).unwrap();
         let second_id: u64 = q.add("b".to_string()).unwrap();
 
-        assert_eq!(q.take().unwrap(), Some((first_id, "a".to_string())));
-        assert_eq!(q.take().unwrap(), Some((second_id, "b".to_string())));
+        assert_eq!(q.take().unwrap(), Some((first_id, 1, "a".to_string())));
+        assert_eq!(q.take().unwrap(), Some((second_id, 1, "b".to_string())));
     }
 
     #[test]
@@ -356,16 +358,16 @@ mod tests {
         q.take().unwrap();
         q.take().unwrap();
 
-        assert_eq!(q.confirm(id1).unwrap(), ConfirmResult::Confirmed);
-        assert_eq!(q.confirm(id2).unwrap(), ConfirmResult::Confirmed);
+        assert_eq!(q.confirm(id1, 1).unwrap(), ConfirmResult::Confirmed);
+        assert_eq!(q.confirm(id2, 1).unwrap(), ConfirmResult::Confirmed);
     }
 
     #[test]
     fn confirm_unknown_id_returns_false() {
         let mut q: Queue = Queue::new();
 
-        assert_eq!(q.confirm(1).unwrap(), ConfirmResult::NotFound);
-        assert_eq!(q.confirm(2).unwrap(), ConfirmResult::NotFound);
+        assert_eq!(q.confirm(1, 1).unwrap(), ConfirmResult::NotFound);
+        assert_eq!(q.confirm(2, 1).unwrap(), ConfirmResult::NotFound);
     }
 
     #[test]
@@ -374,8 +376,8 @@ mod tests {
         let id: u64 = q.add('a'.to_string()).unwrap();
         q.take().unwrap();
 
-        assert_eq!(q.confirm(id).unwrap(), ConfirmResult::Confirmed);
-        assert_eq!(q.confirm(id).unwrap(), ConfirmResult::NotFound);
+        assert_eq!(q.confirm(id, 1).unwrap(), ConfirmResult::Confirmed);
+        assert_eq!(q.confirm(id, 1).unwrap(), ConfirmResult::NotFound);
     }
 
     #[test]
@@ -383,7 +385,7 @@ mod tests {
         let mut q: Queue = Queue::new();
         let id: u64 = q.add("a".to_string()).unwrap();
 
-        assert_eq!(q.confirm(id).unwrap(), ConfirmResult::NotFound);
+        assert_eq!(q.confirm(id, 1).unwrap(), ConfirmResult::NotFound);
     }
 
     const SHORT: Duration = Duration::from_millis(10);
@@ -396,11 +398,11 @@ mod tests {
     fn expired_job_returns_to_queue_with_same_id() {
         let mut q = Queue::with_timeout(SHORT);
         q.add("a".to_string()).unwrap();
-        assert_eq!(q.take().unwrap(), Some((1, "a".to_string())));
+        assert_eq!(q.take().unwrap(), Some((1, 1, "a".to_string())));
 
         wait_past_timeout();
 
-        assert_eq!(q.take().unwrap(), Some((1, "a".to_string())));
+        assert_eq!(q.take().unwrap(), Some((1, 2, "a".to_string())));
     }
 
     #[test]
@@ -417,7 +419,7 @@ mod tests {
         let mut q = Queue::with_timeout(SHORT);
         let id = q.add("a".to_string()).unwrap();
         q.take().unwrap();
-        assert_eq!(q.confirm(id).unwrap(), ConfirmResult::Confirmed);
+        assert_eq!(q.confirm(id, 1).unwrap(), ConfirmResult::Confirmed);
 
         wait_past_timeout();
 
@@ -434,8 +436,8 @@ mod tests {
 
         wait_past_timeout();
 
-        assert_eq!(q.take().unwrap(), Some((1, "a".to_string())));
-        assert_eq!(q.take().unwrap(), Some((2, "b".to_string())));
+        assert_eq!(q.take().unwrap(), Some((1, 2, "a".to_string())));
+        assert_eq!(q.take().unwrap(), Some((2, 2, "b".to_string())));
     }
 
     #[test]
@@ -443,8 +445,8 @@ mod tests {
         let mut q = Queue::with_timeout(SHORT);
         q.add("a".to_string()).unwrap();
 
-        for _ in 0..MAX_RETRY_ATTEMPTS {
-            assert_eq!(q.take().unwrap(), Some((1, "a".to_string())));
+        for try_no in 1..=MAX_RETRY_ATTEMPTS {
+            assert_eq!(q.take().unwrap(), Some((1, try_no, "a".to_string())));
             wait_past_timeout();
         }
 
@@ -462,7 +464,32 @@ mod tests {
         wait_past_timeout();
         q.take().unwrap();
 
-        assert_eq!(q.confirm(id).unwrap(), ConfirmResult::Confirmed);
+        assert_eq!(q.confirm(id, 2).unwrap(), ConfirmResult::Confirmed);
+    }
+
+    #[test]
+    fn slow_worker_cannot_confirm_a_job_of_other_worker() {
+        let mut q = Queue::with_timeout(SHORT);
+        let id = q.add("a".to_string()).unwrap();
+        assert_eq!(q.take().unwrap(), Some((id, 1, "a".to_string())));
+
+        wait_past_timeout();
+        assert_eq!(q.take().unwrap(), Some((id, 2, "a".to_string())));
+        q.timeout = DEFAULT_TIMEOUT;
+
+        assert_eq!(q.confirm(id, 1).unwrap(), ConfirmResult::Expired);
+        assert_eq!(q.confirm(id, 2).unwrap(), ConfirmResult::Confirmed);
+    }
+
+    #[test]
+    fn confirm_of_a_try_that_never_was_returns_not_found() {
+        let mut q = Queue::new();
+        let id = q.add("a".to_string()).unwrap();
+        q.take().unwrap();
+
+        assert_eq!(q.confirm(id, 0).unwrap(), ConfirmResult::NotFound);
+        assert_eq!(q.confirm(id, 2).unwrap(), ConfirmResult::NotFound);
+        assert_eq!(q.confirm(id, 1).unwrap(), ConfirmResult::Confirmed);
     }
 
     #[test]
@@ -473,7 +500,7 @@ mod tests {
 
         wait_past_timeout();
 
-        assert_eq!(q.confirm(id).unwrap(), ConfirmResult::Expired);
+        assert_eq!(q.confirm(id, 1).unwrap(), ConfirmResult::Expired);
     }
 
     #[test]
@@ -483,9 +510,9 @@ mod tests {
         q.take().unwrap();
 
         wait_past_timeout();
-        assert_eq!(q.confirm(id).unwrap(), ConfirmResult::Expired);
+        assert_eq!(q.confirm(id, 1).unwrap(), ConfirmResult::Expired);
 
-        assert_eq!(q.take().unwrap(), Some((id, "a".to_string())));
+        assert_eq!(q.take().unwrap(), Some((id, 2, "a".to_string())));
     }
 
     #[test]
@@ -498,7 +525,7 @@ mod tests {
             wait_past_timeout();
         }
 
-        assert_eq!(q.confirm(id).unwrap(), ConfirmResult::Expired);
+        assert_eq!(q.confirm(id, 1).unwrap(), ConfirmResult::Expired);
         assert_eq!(q.dead_jobs.len(), 1);
     }
 
@@ -510,7 +537,7 @@ mod tests {
         let id = q.add("a".to_string()).unwrap();
         q.take().unwrap();
 
-        assert_eq!(q.confirm(id).unwrap(), ConfirmResult::Expired);
+        assert_eq!(q.confirm(id, 1).unwrap(), ConfirmResult::Expired);
 
         let log = std::fs::read_to_string(&path).unwrap();
         assert_eq!(log, "ADD 1 a\nTAKE 1\nREQUEUE 1\n");
@@ -525,8 +552,8 @@ mod tests {
         q.take().unwrap();
         q.take().unwrap();
 
-        assert_eq!(q.confirm(first).unwrap(), ConfirmResult::Confirmed);
-        assert_eq!(q.confirm(second).unwrap(), ConfirmResult::Confirmed);
+        assert_eq!(q.confirm(first, 1).unwrap(), ConfirmResult::Confirmed);
+        assert_eq!(q.confirm(second, 1).unwrap(), ConfirmResult::Confirmed);
     }
 
     fn temp_log(name: &str) -> String {
@@ -591,9 +618,9 @@ mod tests {
 
         let mut q = restart(q, &path);
         assert_eq!(q.add("c".to_string()).unwrap(), 3);
-        assert_eq!(q.take().unwrap(), Some((1, "a".to_string())));
-        assert_eq!(q.take().unwrap(), Some((2, "b".to_string())));
-        assert_eq!(q.take().unwrap(), Some((3, "c".to_string())));
+        assert_eq!(q.take().unwrap(), Some((1, 1, "a".to_string())));
+        assert_eq!(q.take().unwrap(), Some((2, 1, "b".to_string())));
+        assert_eq!(q.take().unwrap(), Some((3, 1, "c".to_string())));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -604,10 +631,10 @@ mod tests {
         q.add("a".to_string()).unwrap();
         q.add("b".to_string()).unwrap();
         q.take().unwrap();
-        assert_eq!(q.confirm(1).unwrap(), ConfirmResult::Confirmed);
+        assert_eq!(q.confirm(1, 1).unwrap(), ConfirmResult::Confirmed);
 
         let mut q = restart(q, &path);
-        assert_eq!(q.take().unwrap(), Some((2, "b".to_string())));
+        assert_eq!(q.take().unwrap(), Some((2, 1, "b".to_string())));
         assert_eq!(q.take().unwrap(), None);
         let _ = std::fs::remove_file(&path);
     }
@@ -621,7 +648,7 @@ mod tests {
 
         let mut q = restart(q, &path);
         assert_eq!(q.take().unwrap(), None);
-        assert_eq!(q.confirm(1).unwrap(), ConfirmResult::Confirmed);
+        assert_eq!(q.confirm(1, 1).unwrap(), ConfirmResult::Confirmed);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -638,7 +665,7 @@ mod tests {
 
         let mut q = restart(q, &path);
         assert_eq!(q.take().unwrap(), None);
-        assert_eq!(q.confirm(1).unwrap(), ConfirmResult::Confirmed);
+        assert_eq!(q.confirm(1, 2).unwrap(), ConfirmResult::Confirmed);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -712,7 +739,7 @@ mod tests {
         q.add("b".to_string()).unwrap();
         q.add("c".to_string()).unwrap();
         q.take().unwrap();
-        q.confirm(1).unwrap();
+        q.confirm(1, 1).unwrap();
         q.take().unwrap();
 
         let mut q = restart(q, &path);
@@ -720,8 +747,8 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "LAST_ID 3\nADD 3 c\nADD 2 b\nTAKE 2\n"
         );
-        assert_eq!(q.take().unwrap(), Some((3, "c".to_string())));
-        assert_eq!(q.confirm(2).unwrap(), ConfirmResult::Confirmed);
+        assert_eq!(q.take().unwrap(), Some((3, 1, "c".to_string())));
+        assert_eq!(q.confirm(2, 1).unwrap(), ConfirmResult::Confirmed);
         assert_eq!(q.add("d".to_string()).unwrap(), 4);
         let _ = std::fs::remove_file(&path);
     }
@@ -732,7 +759,7 @@ mod tests {
         let mut q = Queue::open(&path).unwrap();
         q.add("a".to_string()).unwrap();
         q.take().unwrap();
-        q.confirm(1).unwrap();
+        q.confirm(1, 1).unwrap();
 
         let mut q = restart(q, &path);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "LAST_ID 1\n");
@@ -748,7 +775,7 @@ mod tests {
         for _ in 0..3 {
             let id = q.add("done".to_string()).unwrap();
             q.take().unwrap();
-            q.confirm(id).unwrap();
+            q.confirm(id, 1).unwrap();
         }
         q.add("a".to_string()).unwrap();
         q.add("b".to_string()).unwrap();
@@ -764,9 +791,9 @@ mod tests {
         // second start, same state from short journal
         let mut q = restart(q, &path);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), compacted);
-        assert_eq!(q.take().unwrap(), Some((4, "a".to_string())));
+        assert_eq!(q.take().unwrap(), Some((4, 2, "a".to_string())));
         assert_eq!(q.in_progress[&4].tries, 2);
-        assert_eq!(q.confirm(5).unwrap(), ConfirmResult::Confirmed);
+        assert_eq!(q.confirm(5, 1).unwrap(), ConfirmResult::Confirmed);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -776,7 +803,7 @@ mod tests {
         let mut q = Queue::open(&path).unwrap();
         let id = q.add("done".to_string()).unwrap();
         q.take().unwrap();
-        q.confirm(id).unwrap();
+        q.confirm(id, 1).unwrap();
         q.add("a".to_string()).unwrap();
         q.timeout = Duration::ZERO;
         for _ in 0..4 {
@@ -791,7 +818,7 @@ mod tests {
         assert_eq!(q.take().unwrap(), None);
         assert_eq!(q.dead_jobs.len(), 1);
         assert_eq!(q.dead_jobs[0].tries, 3);
-        assert_eq!(q.confirm(2).unwrap(), ConfirmResult::Expired);
+        assert_eq!(q.confirm(2, 1).unwrap(), ConfirmResult::Expired);
         let _ = std::fs::remove_file(&path);
     }
 
