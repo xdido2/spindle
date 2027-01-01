@@ -10,11 +10,9 @@ permissions:
 env:
   RUST: "1.100"
 
-# Pushes run on the home-lab runner, pull requests on GitHub's runners.
-# The runner itself also refuses anything but a push by xdido2.
 jobs:
   test:
-    runs-on: ${{ github.event_name == 'push' && fromJSON('["self-hosted", "home-lab"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -25,7 +23,7 @@ jobs:
       - run: cargo test --locked
 
   oldest-rust:
-    runs-on: ${{ github.event_name == 'push' && fromJSON('["self-hosted", "home-lab"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -33,7 +31,7 @@ jobs:
       - run: cargo +1.89 check --locked
 
   python:
-    runs-on: ${{ github.event_name == 'push' && fromJSON('["self-hosted", "home-lab"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       matrix:
@@ -56,7 +54,7 @@ jobs:
       - run: uv run pytest -n 4
 
   docker:
-    runs-on: ${{ github.event_name == 'push' && fromJSON('["self-hosted", "home-lab"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
